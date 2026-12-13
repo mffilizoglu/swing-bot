@@ -317,24 +317,75 @@ def _pmeta(sym, c):
                 min_qty=float(r.get("tradeMinQuantity") or 0), min_usdt=float(r.get("tradeMinUSDT") or 0))
 
 
+def _place_stop(client, sym, side, qty, stop_price, pp, tries=3):
+    """Place the stop and READ IT BACK from the exchange (it shows up about a second later); returns its order id,
+    or None if no stop is there. A stop that was sent but never showed up is cancelled before trying again,
+    so there are never two."""
+    def stops_now():
+        try:
+            return [o for o in client.open_orders(sym) if o.get("type") == "STOP_MARKET" and o.get("positionSide") == side]
+        except Exception:
+            return []
+    for k in range(tries):
+        oid = None
+        try:
+            r = client.stop(sym, side, qty, round(stop_price, pp))
+            oid = str((r or {}).get("order", {}).get("orderId") or "") or None
+        except Exception:
+            pass
+        for _ in range(5):
+            time.sleep(1)
+            found = stops_now()
+            if oid and any(str(o.get("orderId")) == oid for o in found):
+                return oid
+        if oid:
+            try:
+                client.cancel(sym, oid)
+            except Exception:
+                pass
+    return None
+
+
 def _open(sym, cls, sig, price, qty, notional, risk_usd, atr_pct, c, client=None, plan=None, meta=None):
-    """`plan` is written BEFORE the order (journal.make_plan) and stored with the position."""
+    """`plan` is written BEFORE the order (journal.make_plan) and stored with the position.
+    On the exchange: isolated margin (a position can never lose more than its own margin), the order, then a
+    stop that is confirmed on the exchange; no confirmed stop = the position is closed at once."""
     stop = _price_at(price, sig["side"], -sig["stop_pct"])
-    stop_id = None
     if client is not None:
+        pp = (meta or _pmeta(sym, c))["pp"]
+        try:
+            client.set_isolated(sym)
+        except Exception:
+            pass                                             # already isolated, or a position is open
         try:
             client.set_leverage(sym, sig["side"], max(1, int(math.ceil(c["max_leverage"]))))
         except Exception:
             pass
         r = client.market(sym, sig["side"], qty, opening=True)
         price = float((r or {}).get("order", {}).get("avgPrice") or price) or price
+        for _ in range(5):                                   # what BingX ACTUALLY filled (it may round the amount
+            time.sleep(1)                                    # down); the stop must cover exactly that
+            held = [x for x in client.positions() if x.get("symbol") == sym and x.get("positionSide") == sig["side"]
+                    and abs(float(x.get("positionAmt") or 0)) > 0]
+            if held:
+                qty = abs(float(held[0]["positionAmt"]))
+                price = float(held[0].get("avgPrice") or price) or price
+                notional, risk_usd = qty * price, qty * price * sig["stop_pct"]
+                break
         stop = _price_at(price, sig["side"], -sig["stop_pct"])
-        s = client.stop(sym, sig["side"], qty, round(stop, (meta or _pmeta(sym, c))["pp"]))
-        stop_id = str((s or {}).get("order", {}).get("orderId") or "")
     pos_id = _exec("INSERT INTO swing_positions(mode,symbol,cls,kind,side,qty,entry,entry_ts,stop,stop_gain,init_stop_pct,"
           "best_gain,atr_pct,risk_usd,notional,status,stop_order_id,last_check_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,'open',?,?)",
           (c["mode"], sym, cls, sig["kind"], sig["side"], qty, price, time.time(), stop, -sig["stop_pct"], sig["stop_pct"],
-           atr_pct, risk_usd, notional, stop_id, int(time.time() * 1000)))
+           atr_pct, risk_usd, notional, None, int(time.time() * 1000)))
+    if client is not None:
+        stop_id = _place_stop(client, sym, sig["side"], qty, stop, pp)
+        if not stop_id:                                      # never leave a position without a stop
+            row = _rows("SELECT * FROM swing_positions WHERE id=?", (pos_id,))[0]
+            _close(row, bingx.last_price(sym) or price, "no_stop", c, client)
+            event("error", sym, f"SAFETY: BingX did not confirm the stop for {sig['side']} {sym}; the position was "
+                                f"closed at once.", c["mode"], push=True)
+            return None
+        _exec("UPDATE swing_positions SET stop_order_id=? WHERE id=?", (stop_id, pos_id))
     if plan:
         try:
             journal.record_open(pos_id, c["mode"], plan, entry_price=price, stop_price=stop)
@@ -342,6 +393,33 @@ def _open(sym, cls, sig, price, qty, notional, risk_usd, atr_pct, c, client=None
             event("error", sym, f"journal: {e}", c["mode"])
     event("open", sym, f"Opened {sig['side']} {sym} at {price:.6g}, stop {stop:.6g} ({sig['stop_pct']:.1%}), "
                        f"${notional:,.0f} exposure, ${risk_usd:,.0f} at risk. {sig['why']}.", c["mode"], push=True)
+    return pos_id
+
+
+def ensure_stops(c, client):
+    """Watchdog (every scan): each open position that still exists on the exchange must have its stop order there.
+    A missing stop is placed again; if that fails, the position is closed."""
+    if client is None:
+        return
+    live = {(x.get("symbol"), x.get("positionSide")) for x in client.positions() if abs(float(x.get("positionAmt") or 0)) > 0}
+    for p in open_positions(c["mode"]):
+        if (p["symbol"], p["side"]) not in live:
+            continue                                         # closed on the exchange: manage() records it
+        try:
+            ids = {str(o.get("orderId")) for o in client.open_orders(p["symbol"])}
+            if p["stop_order_id"] and p["stop_order_id"] in ids:
+                continue
+            oid = _place_stop(client, p["symbol"], p["side"], p["qty"], p["stop"], _pmeta(p["symbol"], c)["pp"])
+            if oid:
+                _exec("UPDATE swing_positions SET stop_order_id=? WHERE id=?", (oid, p["id"]))
+                event("stop", p["symbol"], f"SAFETY: the stop for {p['side']} {p['symbol']} was missing on BingX; "
+                                           f"placed again at {p['stop']:.6g}.", c["mode"], push=True)
+            else:
+                _close(p, bingx.last_price(p["symbol"]) or p["entry"], "no_stop", c, client)
+                event("error", p["symbol"], f"SAFETY: could not restore the stop for {p['side']} {p['symbol']}; "
+                                            f"the position was closed.", c["mode"], push=True)
+        except Exception as e:
+            event("error", p["symbol"], f"stop check {p['symbol']}: {type(e).__name__}", c["mode"])
 
 
 def _move_stop(p, new_gain, c, client=None):

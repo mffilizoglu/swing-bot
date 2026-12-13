@@ -131,6 +131,7 @@ def run(snap=None):
         return dict(skipped="fade rule is off")
     client = bingx.Client(c["mode"]) if c["mode"] in ("demo", "live") else None
     manage(c, client)
+    sb.ensure_stops(c, client)                               # every position must have its stop on BingX
     con, tic = bingx.contracts(), bingx.tickers()
     cands = candidates(c, con, tic)
     eq = sb.equity(c, client)
