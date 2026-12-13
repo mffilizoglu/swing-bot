@@ -8,7 +8,7 @@
   EXIT     whichever comes first: the stop, or 6 hours after entry (closed at the market)
   SIZE     the position is 3% of the account (= about 0.9% of the account lost if the stop is hit),
            and never more than 1% at risk
-  LIMITS   at most 2 new fade shorts per UTC day; one position per coin; the bot's halts apply
+  LIMITS   no daily limit (13 Dec 2026: the 2/day cap halved profit, +1.9% vs +3.9%/yr, same -10% worst fall); one position per coin; the bot's halts apply
            (kill switch, 15% below peak, 5% lost today); total exposure within max_leverage
 Test, 2022-2026 after costs: 58% winners, +0.57% price per trade (+0.019R), 4 of 5 years positive (2024 lost),
 5 coins made 79% of the profit. A thin edge: PAPER/DEMO first, judged in the trade journal after 30-50 trades.
@@ -23,7 +23,7 @@ import swingbot as sb
 import swing_journal as journal
 
 FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=6.0, fade_position_pct=0.03,
-                     fade_max_risk=0.01, fade_max_per_day=2, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30)
+                     fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30)
 
 SETUP = dict(
     thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
@@ -148,7 +148,7 @@ def run(snap=None):
         if stops:
             notes.append(f"{sym}: no new trades ({'; '.join(stops)})")
             continue
-        if opened_today(c["mode"]) >= c["fade_max_per_day"]:
+        if c["fade_max_per_day"] and opened_today(c["mode"]) >= c["fade_max_per_day"]:      # 0 = no limit
             notes.append(f"{sym}: today's limit of {c['fade_max_per_day']} fade shorts is used")
             continue
         try:
