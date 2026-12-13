@@ -1,0 +1,58 @@
+name: swing-bot
+
+# One job runs ~5h40m (checks every 2 minutes), saves its encrypted records, then starts the next job.
+# The hourly schedule only revives the chain if it ever stops; the concurrency group lets one job run at a time.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+
+concurrency:
+  group: swing-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}        # the newest records, not the ones from when this job was queued
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -q -r requirements.txt
+
+      - name: Unlock the records
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          if [ -f state/swing.db.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY -in state/swing.db.enc -out state/swing.db
+          fi
+          git config user.name "swing-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Run the bot
+        env:
+          BINGX_API_KEY: ${{ secrets.BINGX_API_KEY }}
+          BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          BOT_MODE: ${{ vars.BOT_MODE || 'demo' }}
+          RUN_MINUTES: ${{ vars.RUN_MINUTES || '340' }}
+        run: python swing_online.py
+
+      - name: Start the next run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run bot.yml --ref ${{ github.ref_name }}

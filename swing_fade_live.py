@@ -1,0 +1,202 @@
+"""FADE THE PUMP, live rule for the swing bot (13 Dec 2026). Research: swing_fade_tf.py, swing_fade_check.py.
+
+  WHO      smaller coins: BingX USDT perpetuals ranked 51-200 by 24h volume, listed 30+ days
+  TRIGGER  up >= 40% over the last 24 hours (checked every 5 minutes)
+  ENTRY    short at the market right away
+  STOP     30% above entry, placed on the exchange with the order (wide on purpose: a coin that just rose
+           40% swings hard; 15-20% stops were hit too often in the test)
+  EXIT     whichever comes first: the stop, or 6 hours after entry (closed at the market)
+  SIZE     the position is 3% of the account (= about 0.9% of the account lost if the stop is hit),
+           and never more than 1% at risk
+  LIMITS   at most 2 new fade shorts per UTC day; one position per coin; the bot's halts apply
+           (kill switch, 15% below peak, 5% lost today); total exposure within max_leverage
+Test, 2022-2026 after costs: 58% winners, +0.57% price per trade (+0.019R), 4 of 5 years positive (2024 lost),
+5 coins made 79% of the profit. A thin edge: PAPER/DEMO first, judged in the trade journal after 30-50 trades.
+"""
+import datetime as dt
+import json
+import time
+
+import bingx
+import db
+import swingbot as sb
+import swing_journal as journal
+
+FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=6.0, fade_position_pct=0.03,
+                     fade_max_risk=0.01, fade_max_per_day=2, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30)
+
+SETUP = dict(
+    thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
+           "over the next few hours than keep going.",
+    assumption="Part of the pump reverses within 6 hours. Expect about 6 of 10 such trades to win, most of them small; "
+               "the stop is far away, so a loser costs more than a typical winner. Only the total over many trades counts.",
+    entry_reason="At the market as soon as the 24-hour rise passed 40% (checked every 5 minutes).",
+    stop_reason="30% above entry: wide on purpose. A coin that just rose 40% swings 10-20% in an hour; tighter stops "
+                "were hit too often in the test. If it rises another 30%, this pump is not fading.",
+    invalidation="Price 30% above entry: the pump is still running.",
+)
+
+
+def cfg():
+    c = sb.settings()
+    for k, v in FADE_DEFAULTS.items():
+        c.setdefault(k, v)
+    return c
+
+
+def meta(sym, con=None):
+    m = sb.universe().get("meta", {}).get(sym)
+    if m:
+        return m
+    r = (con or bingx.contracts())[sym]
+    return dict(qp=int(r.get("quantityPrecision") or 4), pp=int(r.get("pricePrecision") or 4),
+                min_qty=float(r.get("tradeMinQuantity") or 0), min_usdt=float(r.get("tradeMinUSDT") or 0),
+                name=r.get("displayName") or sym)
+
+
+def candidates(c, con=None, tic=None):
+    """The smaller coins up at least fade_pump over 24h right now: [(symbol, rise, rank)]."""
+    con, tic = con or bingx.contracts(), tic or bingx.tickers()
+    now = time.time() * 1000
+    ok = [s for s, r in con.items() if str(r.get("apiStateOpen")).lower() == "true" and r.get("status") == 1
+          and s.endswith("-USDT") and not s.startswith("NC") and s.split("-")[0] not in sb.STABLES and not s[0].isdigit()]
+    vol = {s: float((tic.get(s) or {}).get("quoteVolume") or 0) for s in ok}
+    ranked = sorted(ok, key=lambda s: -vol[s])
+    out = []
+    for rank, s in enumerate(ranked[int(c["fade_rank_from"]):int(c["fade_rank_to"])], start=int(c["fade_rank_from"]) + 1):
+        rise = float((tic.get(s) or {}).get("priceChangePercent") or 0) / 100
+        age_days = (now - float(con[s].get("launchTime") or now)) / 86400e3
+        if rise >= c["fade_pump"]:
+            out.append(dict(symbol=s, rise=rise, rank=rank, age_days=round(age_days), too_new=age_days < c["fade_min_age_days"]))
+    return sorted(out, key=lambda x: -x["rise"])
+
+
+def opened_today(mode):
+    day0 = dt.datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0).replace(tzinfo=dt.timezone.utc).timestamp()
+    n = sb._rows("SELECT COUNT(*) AS n FROM swing_positions WHERE kind='fade' AND mode=? AND entry_ts>=?", (mode, day0))[0]["n"]
+    n += sb._rows("SELECT COUNT(*) AS n FROM swing_pending WHERE kind='fade' AND ts>=? AND status IN ('waiting','approved')",
+                  (day0,))[0]["n"] if mode == "live" else 0
+    return n
+
+
+def _klines(sym, since_ms):
+    rows = bingx.public("/openApi/swap/v3/quote/klines", symbol=sym, interval="5m", startTime=int(since_ms), limit=100) or []
+    out = [(int(r["time"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])) for r in rows]
+    return sorted(out)
+
+
+def manage(c, client=None):
+    """Open fade shorts: stop (paper: from 5-minute highs; demo/live: the exchange's order), extremes for the
+    journal, and the 6-hour time exit."""
+    live_pos = None
+    if client is not None:
+        live_pos = {(x.get("symbol"), x.get("positionSide")) for x in client.positions()
+                    if abs(float(x.get("positionAmt") or 0)) > 0}
+    for p in [x for x in sb.open_positions(c["mode"]) if x["kind"] == "fade"]:
+        try:
+            if live_pos is not None and (p["symbol"], p["side"]) not in live_pos:
+                sb._close(p, p["stop"], "exchange", c)             # the exchange's stop closed it
+                continue
+            bars = [b for b in _klines(p["symbol"], p["entry_ts"] * 1000) if b[0] >= int(p["entry_ts"] * 1000) - 300_000]
+            closed = False
+            for t, o, h, l, cl in bars:
+                if c["mode"] == "paper" and h >= p["stop"]:          # a short's stop: the price rises to it
+                    sb._close(p, max(o, p["stop"]), "gap" if o >= p["stop"] else "stop", c)
+                    closed = True
+                    break
+                fav, adv = 1 - l / p["entry"], 1 - h / p["entry"]
+                if fav > (p.get("mfe") or 0) or adv < (p.get("mae") or 0):
+                    p["mfe"], p["mae"] = max(p.get("mfe") or 0, fav), min(p.get("mae") or 0, adv)
+                    sb._exec("UPDATE swing_positions SET mfe=?, mae=? WHERE id=?", (p["mfe"], p["mae"], p["id"]))
+            if closed:
+                continue
+            if time.time() >= p["entry_ts"] + c["fade_hold_hours"] * 3600:
+                px = bingx.last_price(p["symbol"]) or (bars[-1][4] if bars else p["entry"])
+                due = p["entry_ts"] + c["fade_hold_hours"] * 3600
+                late = time.time() - due > 1800                      # the app was off: not the planned exit
+                sb._close(p, px, "time_late" if late else "time", c, client)   # market close first...
+                if client is not None and p.get("stop_order_id"):
+                    try:
+                        client.cancel(p["symbol"], p["stop_order_id"])   # ...then remove its stop order
+                    except Exception:
+                        pass
+        except Exception as e:
+            sb.event("error", p["symbol"], f"fade manage {p['symbol']}: {type(e).__name__}: {e}", c["mode"])
+
+
+def run(snap=None):
+    """One scan: manage open fade shorts, then open new ones. Called every 5 minutes by the server."""
+    c = cfg()
+    if not c.get("fade_enabled"):
+        return dict(skipped="fade rule is off")
+    client = bingx.Client(c["mode"]) if c["mode"] in ("demo", "live") else None
+    manage(c, client)
+    con, tic = bingx.contracts(), bingx.tickers()
+    cands = candidates(c, con, tic)
+    eq = sb.equity(c, client)
+    stops = sb.halts(c, eq, snap)
+    held = {p["symbol"] for p in sb.open_positions(c["mode"])}
+    waiting = {p["symbol"] for p in sb._rows("SELECT symbol FROM swing_pending WHERE status='waiting'")}
+    opened, notes = [], []
+    for x in cands:
+        sym = x["symbol"]
+        if x["too_new"]:
+            notes.append(f"{sym}: listed only {x['age_days']} days ago (the test covered coins with history)")
+            continue
+        if sym in held or sym in waiting:
+            continue
+        if stops:
+            notes.append(f"{sym}: no new trades ({'; '.join(stops)})")
+            continue
+        if opened_today(c["mode"]) >= c["fade_max_per_day"]:
+            notes.append(f"{sym}: today's limit of {c['fade_max_per_day']} fade shorts is used")
+            continue
+        try:
+            m = meta(sym, con)
+            price = bingx.last_price(sym)
+            used = sum(p["notional"] for p in sb.open_positions(c["mode"]))
+            notional = min(eq * c["fade_position_pct"], eq * c["fade_max_risk"] / c["fade_stop"], eq * c["max_leverage"] - used)
+            qty = sb._round_down(notional / price, m["qp"])
+            if qty < m["min_qty"] or qty * price < m["min_usdt"]:
+                notes.append(f"{sym}: below BingX's minimum order size")
+                continue
+            notional = qty * price
+            risk_usd = notional * c["fade_stop"]
+            f = dict(sym=sym.replace("-USDT", ""), rise=100 * x["rise"])
+            sig = dict(side="SHORT", kind="fade", setup="fade", stop_pct=c["fade_stop"],
+                       why=f"up {100 * x['rise']:.0f}% in 24h (volume rank {x['rank']}): fade the pump",
+                       expected=sb._expected("fade"), time_limit_h=c["fade_hold_hours"],
+                       exits=[f"STOP at {price * (1 + c['fade_stop']):.6g} ({c['fade_stop']:.0%} above entry): "
+                              f"a full planned loss of ${risk_usd:,.0f} (1R).",
+                              f"TIME: closed at the market {c['fade_hold_hours']:g} hours after entry, win or lose.",
+                              "No profit target and no moving stop: the test found holding to the time limit worked best."],
+                       **{k: v.format(**f) for k, v in SETUP.items()})
+            plan = journal.make_plan(sym, "crypto", sig, price, notional, risk_usd, eq, c)
+            plan["context"] = dict(rise_24h=round(x["rise"], 3), volume_rank=x["rank"], listed_days=x["age_days"])
+            if c["mode"] == "live":                                  # real money waits for the user's APPROVE
+                sb._exec("INSERT INTO swing_pending(ts,symbol,cls,kind,side,qty,ref_price,stop_pct,atr_pct,risk_usd,"
+                         "notional,status,note,plan) VALUES (?,?,?,?,?,?,?,?,?,?,?,'waiting',?,?)",
+                         (time.time(), sym, "crypto", "fade", "SHORT", qty, price, c["fade_stop"], None, risk_usd,
+                          notional, sig["why"], json.dumps(plan)))
+                sb.event("proposal", sym, f"APPROVAL NEEDED (fade, decide within minutes): SHORT {sym} at about "
+                                          f"{price:.6g}, stop 30% above, ${risk_usd:,.0f} at risk.", c["mode"], push=True)
+            else:
+                sb._open(sym, "crypto", sig, price, qty, notional, risk_usd, None, c, client, plan=plan, meta=m)
+            opened.append(sym)
+            held.add(sym)
+        except Exception as e:
+            sb.event("error", sym, f"fade {sym}: {type(e).__name__}: {e}", c["mode"])
+    last = dict(ts=time.time(), mode=c["mode"], candidates=cands[:10], opened=opened, notes=notes[:10],
+                today=opened_today(c["mode"]), max_per_day=c["fade_max_per_day"], halts=stops)
+    db.set_setting("swing_fade_last", json.dumps(last))
+    return last
+
+
+def status():
+    c = cfg()
+    try:
+        last = json.loads(db.get_setting("swing_fade_last") or "{}")
+    except ValueError:
+        last = {}
+    return dict(enabled=bool(c["fade_enabled"]), rules={k: c[k] for k in FADE_DEFAULTS}, last=last,
+                expected=sb._expected("fade"))

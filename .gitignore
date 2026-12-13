@@ -1,0 +1,5 @@
+.env
+*.db
+*.copy
+state/swing.db
+__pycache__/

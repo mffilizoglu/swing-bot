@@ -1,0 +1,21 @@
+{
+ "trend": {
+  "win": 30.8,
+  "avg_win_r": 2.47,
+  "avg_loss_r": -1.03,
+  "exp_r": 0.05,
+  "n": 872,
+  "period": "2020-2026, 86 markets, after costs",
+  "avg_days": 28.9
+ },
+ "fade": {
+  "win": 58.2,
+  "avg_win_r": 0.32,
+  "avg_loss_r": -0.4,
+  "exp_r": 0.019,
+  "n": 1115,
+  "period": "2022-2026, 86 small coins (BingX ranks 51-200), 15-min candles, after costs",
+  "avg_hours": 6,
+  "avg_move_pct": 0.57
+ }
+}
