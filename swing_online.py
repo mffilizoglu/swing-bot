@@ -97,6 +97,13 @@ def save(reason):
 
 def main():
     mode = setup()
+    if mode == "demo":                                   # can GitHub's server reach the demo account?
+        import bingx
+        t = bingx.test_connection("demo")
+        if not t.get("ok"):
+            log(f"BingX connection FAILED: {t.get('error')}  (an IP limit on the API key is the usual cause)")
+            sys.exit(3)
+        log(f"BingX demo connected; hedge mode {'on' if t.get('hedge_mode') else 'OFF (needed for shorts)'}")
     log(f"bot started, mode {mode.upper()}, checking every {INTERVAL}s for {RUN_MINUTES:.0f} minutes")
     end = time.time() + RUN_MINUTES * 60
     last_sig, last_save, scans, errors = signature(), time.time(), 0, 0
