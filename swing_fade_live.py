@@ -41,8 +41,11 @@ _REGIME = {}
 SETUP = dict(
     thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
            "over the next few hours than keep going.",
-    assumption="Part of the pump reverses within 6 hours. Expect about 6 of 10 such trades to win, most of them small; "
-               "the stop is far away, so a loser costs more than a typical winner. Only the total over many trades counts.",
+    assumption="Part of the pump reverses within 6 hours. PLANNED CLOSE: {close}, 6 hours after entry, at the market, "
+               "win or lose (earlier only if the stop is hit). In the test the price was usually lowest about 3 hours in "
+               "(half the trades reached +10% or more); about 2 of 3 trades won. No profit target and no partial close: "
+               "closing half at +10/15/20% won more often but earned less (+1.4/1.7/1.7% vs +1.85% per trade, "
+               "2024-26), because the big drops are what pay for the stopped trades. Only the total over many trades counts.",
     entry_reason="At the market within 30 minutes of the 24-hour rise passing 40% (checked every 2 minutes), "
                  "a fresh pump only, with fewer than 4 fade shorts open and no steady bull market.",
     stop_reason="30% above entry: wide on purpose. A coin that just rose 40% swings 10-20% in an hour; tighter stops "
@@ -271,14 +274,18 @@ def run(snap=None):
                 continue
             notional = qty * price
             risk_usd = notional * c["fade_stop"]
-            f = dict(sym=sym.replace("-USDT", ""), rise=100 * x["rise"])
+            due = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=float(c["fade_hold_hours"]))
+            f = dict(sym=sym.replace("-USDT", ""), rise=100 * x["rise"],
+                     close=f"{due:%d %b %H:%M} UTC ({due + dt.timedelta(hours=3):%H:%M} Turkey time)")
             sig = dict(side="SHORT", kind="fade", setup="fade", stop_pct=c["fade_stop"],
                        why=f"up {100 * x['rise']:.0f}% in 24h (volume rank {x['rank']}): fade the pump",
                        expected=sb._expected("fade"), time_limit_h=c["fade_hold_hours"],
                        exits=[f"STOP at {price * (1 + c['fade_stop']):.6g} ({c['fade_stop']:.0%} above entry): "
                               f"a full planned loss of ${risk_usd:,.0f} (1R).",
-                              f"TIME: closed at the market {c['fade_hold_hours']:g} hours after entry, win or lose.",
-                              "No profit target and no moving stop: the test found holding to the time limit worked best."],
+                              f"TIME: closed at the market at {f['close']}, {c['fade_hold_hours']:g} hours after entry, "
+                              f"win or lose.",
+                              "No profit target, no partial close, no moving stop: all tested (swing_scenarios), all earned "
+                              "less than holding to the time limit."],
                        **{k: v.format(**f) for k, v in SETUP.items()})
             plan = journal.make_plan(sym, "crypto", sig, price, notional, risk_usd, eq, c)
             plan["context"] = dict(rise_24h=round(x["rise"], 3), volume_rank=x["rank"], listed_days=x["age_days"],
