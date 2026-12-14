@@ -6,7 +6,7 @@ its records and starts the next job (.github/workflows/bot.yml).
   records       state/swing.db, stored in the repository ENCRYPTED (state/swing.db.enc, key = secret STATE_KEY)
 
 Secrets (GitHub > Settings > Secrets and variables > Actions): BINGX_API_KEY, BINGX_SECRET_KEY, STATE_KEY,
-optional NTFY_TOPIC (phone alerts via the ntfy app). Variable BOT_MODE: paper or demo (default demo).
+optional NTFY_TOPIC (phone alerts via the ntfy app), optional DASH_PASSWORD (the phone page, docs/: GitHub Pages). Variable BOT_MODE: paper or demo (default demo).
 LIVE is refused here on purpose: real-money trades need the user's APPROVE, which only the local app offers.
 The public log prints no trades, balances or keys; details are in the encrypted records and the phone alerts.
 """
@@ -85,6 +85,12 @@ def save(reason):
                     "-in", str(tmp), "-out", str(ENC)], check=True)
     tmp.unlink()
     subprocess.run(["git", "add", str(ENC)], check=True, cwd=HERE)
+    try:                                                                # the phone page (encrypted, docs/data.json)
+        import dashboard
+        if dashboard.write():
+            subprocess.run(["git", "add", str(dashboard.OUT)], check=True, cwd=HERE)
+    except Exception as e:
+        log(f"phone page error: {type(e).__name__}")
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=HERE).returncode == 0:
         return
     subprocess.run(["git", "commit", "-q", "-m", f"records: {reason}"], check=True, cwd=HERE)

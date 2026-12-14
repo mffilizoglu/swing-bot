@@ -47,6 +47,7 @@ jobs:
           BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
           STATE_KEY: ${{ secrets.STATE_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          DASH_PASSWORD: ${{ secrets.DASH_PASSWORD }}
           BOT_MODE: ${{ vars.BOT_MODE || 'demo' }}
           RUN_MINUTES: ${{ vars.RUN_MINUTES || '340' }}
         run: python swing_online.py
