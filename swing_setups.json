@@ -9,13 +9,14 @@
   "avg_days": 28.9
  },
  "fade": {
-  "win": 58.2,
-  "avg_win_r": 0.32,
-  "avg_loss_r": -0.4,
-  "exp_r": 0.019,
-  "n": 1115,
+  "win": 66.8,
+  "avg_win_r": 0.34,
+  "avg_loss_r": -0.46,
+  "exp_r": 0.078,
+  "n": 380,
   "period": "2022-2026, 86 small coins (BingX ranks 51-200), 15-min candles, after costs",
   "avg_hours": 6,
-  "avg_move_pct": 0.57
+  "avg_move_pct": 2.34,
+  "note": "14 Dec 2026 rule: fresh pumps only, max 4 open, paused in a steady bull (swing_scenarios.py)"
  }
 }

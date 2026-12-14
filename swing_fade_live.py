@@ -10,6 +10,17 @@
            and never more than 1% at risk
   LIMITS   no daily limit (13 Dec 2026: the 2/day cap halved profit, +1.9% vs +3.9%/yr, same -10% worst fall); one position per coin; the bot's halts apply
            (kill switch, 15% below peak, 5% lost today); total exposure within max_leverage
+  ADDED 14 Dec 2026 (swing_scenarios.py; each one better in BOTH 2022-23 and 2024-26):
+    FRESH    only a pump that crossed 40% in the last 30 minutes, after 6+ hours below the line. Re-shorting a coin
+             that is still up after a 6-hour close averaged about zero; entries 30+ minutes late lost.
+    MAX 4    at most 4 fade shorts open at once. Shorts opened while 5+ were already open lost -1.8% each
+             (crowded pump days = a market-wide mania). A BTC long hedge did not help (correlation -0.08).
+    BULL     paused in a STEADY BULL MARKET: BTC 50-day average above its 200-day AND BTC up 20%+ over 90 days.
+             Fades lost 4 quarters in a row in the 2024 bull. Riding the pump (long) instead was a lottery:
+             median trade -10%, all profit from 5 coins. Not used.
+    Together, 2024-26: +1.85%/trade (was +0.43%), +5.4%/yr (was +3.8%), worst drop -3.1% (was -9.2%), every year positive.
+  WATCH ONLY: PANIC BOUNCE (coin -35% in 24h while BTC -7%): logged, never traded. 7 events since 2022, 5 won;
+             the 2022 half of the test lost. Collecting evidence.
 Test, 2022-2026 after costs: 58% winners, +0.57% price per trade (+0.019R), 4 of 5 years positive (2024 lost),
 5 coins made 79% of the profit. A thin edge: PAPER/DEMO first, judged in the trade journal after 30-50 trades.
 """
@@ -23,14 +34,17 @@ import swingbot as sb
 import swing_journal as journal
 
 FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=6.0, fade_position_pct=0.03,
-                     fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30)
+                     fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30,
+                     fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True)
+_REGIME = {}
 
 SETUP = dict(
     thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
            "over the next few hours than keep going.",
     assumption="Part of the pump reverses within 6 hours. Expect about 6 of 10 such trades to win, most of them small; "
                "the stop is far away, so a loser costs more than a typical winner. Only the total over many trades counts.",
-    entry_reason="At the market as soon as the 24-hour rise passed 40% (checked every 5 minutes).",
+    entry_reason="At the market within 30 minutes of the 24-hour rise passing 40% (checked every 2 minutes), "
+                 "a fresh pump only, with fewer than 4 fade shorts open and no steady bull market.",
     stop_reason="30% above entry: wide on purpose. A coin that just rose 40% swings 10-20% in an hour; tighter stops "
                 "were hit too often in the test. If it rises another 30%, this pump is not fading.",
     invalidation="Price 30% above entry: the pump is still running.",
@@ -69,6 +83,76 @@ def candidates(c, con=None, tic=None):
         if rise >= c["fade_pump"]:
             out.append(dict(symbol=s, rise=rise, rank=rank, age_days=round(age_days), too_new=age_days < c["fade_min_age_days"]))
     return sorted(out, key=lambda x: -x["rise"])
+
+
+def market_regime():
+    """Bitcoin's mood from daily closes up to yesterday (cached for an hour). steady_bull pauses the fade rule."""
+    if _REGIME.get("ts", 0) > time.time() - 3600:
+        return _REGIME["v"]
+    try:
+        rows = bingx.public("/openApi/swap/v3/quote/klines", symbol="BTC-USDT", interval="1d", limit=260) or []
+        cl = [float(r["close"]) for r in sorted(rows, key=lambda r: int(r["time"]))][:-1]     # drop today's open bar
+        if len(cl) < 200:
+            raise ValueError(f"only {len(cl)} daily bars")
+        ma50, ma200, r90 = sum(cl[-50:]) / 50, sum(cl[-200:]) / 200, cl[-1] / cl[-91] - 1
+        v = dict(btc=cl[-1], ma50=round(ma50), ma200=round(ma200), r90=round(r90, 3), above200=cl[-1] > ma200,
+                 steady_bull=ma50 > ma200 and r90 > 0.20, error=None)
+    except Exception as e:
+        v = dict(steady_bull=False, error=f"{type(e).__name__}: {e}")                    # unknown: keep the base rule
+    _REGIME.update(ts=time.time() if not v.get("error") else time.time() - 3300, v=v)
+    return v
+
+
+def fresh_cross(sym, thr, minutes):
+    """(fresh, minutes_since_cross). Fresh = the 24h rise crossed thr within the last `minutes`, after 6+ hours below
+    it: the events the test traded. Uses 5-minute candles over the last ~33 hours."""
+    now = time.time() * 1000
+    rows = bingx.public("/openApi/swap/v3/quote/klines", symbol=sym, interval="5m", startTime=int(now - 33 * 3600e3),
+                        limit=420) or []
+    bars = sorted((int(r["time"]), float(r["close"])) for r in rows)
+    if len(bars) < 300:
+        return None, None
+    import bisect
+    times = [t for t, _ in bars]
+    above = []
+    for t, cl in bars:
+        k = bisect.bisect_right(times, t - 86400e3) - 1
+        if k >= 0 and t >= now - 7 * 3600e3:
+            above.append((t, cl / bars[k][1] - 1 >= thr))
+    if not above or not above[-1][1]:
+        return False, None
+    first = above[-1][0]                                   # the start of the current run above the line
+    for t, a in reversed(above):
+        if not a:
+            break
+        first = t
+    gap_ok = all(not a for t, a in above if first - 6 * 3600e3 <= t < first)
+    since = (now - first) / 60e3
+    return bool(gap_ok and since <= minutes + 5), round(since)          # +5: the 5-minute candle's own length
+
+
+def bounce_watch(c, con, tic):
+    """WATCH ONLY: a coin down 35%+ in 24h while BTC is down 7%+ (the panic-bounce idea). Logged once per coin per day."""
+    btc = float((tic.get("BTC-USDT") or {}).get("priceChangePercent") or 0) / 100
+    if btc > -0.07:
+        return []
+    try:
+        seen = json.loads(db.get_setting("swing_bounce_watch") or "{}")
+    except ValueError:
+        seen = {}
+    ranked = sorted([s for s in con if s.endswith("-USDT")], key=lambda s: -float((tic.get(s) or {}).get("quoteVolume") or 0))
+    out = []
+    for rank, s in enumerate(ranked[:200], start=1):
+        ch = float((tic.get(s) or {}).get("priceChangePercent") or 0) / 100
+        if ch <= -0.35 and seen.get(s, 0) < time.time() - 86400:
+            px = float((tic.get(s) or {}).get("lastPrice") or 0)
+            seen[s] = time.time()
+            out.append(s)
+            sb.event("watch", s, f"PANIC BOUNCE (watch only, not traded): {s} {100 * ch:.0f}% in 24h while BTC "
+                                  f"{100 * btc:.0f}%, price {px:.6g}, volume rank {rank}. Test: long, stop 25%, "
+                                  f"close after 24h.", c["mode"])
+    db.set_setting("swing_bounce_watch", json.dumps({k: v for k, v in seen.items() if v > time.time() - 3 * 86400}))
+    return out
 
 
 def opened_today(mode):
@@ -138,6 +222,12 @@ def run(snap=None):
     stops = sb.halts(c, eq, snap)
     held = {p["symbol"] for p in sb.open_positions(c["mode"])}
     waiting = {p["symbol"] for p in sb._rows("SELECT symbol FROM swing_pending WHERE status='waiting'")}
+    reg = market_regime()
+    try:
+        watch = bounce_watch(c, con, tic)
+    except Exception as e:
+        watch = []
+        sb.event("error", None, f"bounce watch: {type(e).__name__}: {e}", c["mode"])
     opened, notes = [], []
     for x in cands:
         sym = x["symbol"]
@@ -148,6 +238,24 @@ def run(snap=None):
             continue
         if stops:
             notes.append(f"{sym}: no new trades ({'; '.join(stops)})")
+            continue
+        if c["fade_bull_pause"] and reg.get("steady_bull"):
+            notes.append(f"{sym}: paused, steady bull market (BTC 50-day above 200-day, {100 * reg['r90']:+.0f}% in 90 days): "
+                         f"fades lost in the 2024 bull")
+            continue
+        n_open = sum(1 for p in sb.open_positions(c["mode"]) if p["kind"] == "fade")
+        if c["fade_max_open"] and n_open >= c["fade_max_open"]:
+            notes.append(f"{sym}: {n_open} fade shorts already open (max {c['fade_max_open']}): a crowded pump day")
+            continue
+        try:
+            fresh, since = fresh_cross(sym, c["fade_pump"], c["fade_fresh_minutes"])
+        except Exception as e:
+            fresh, since = None, None
+            sb.event("error", sym, f"fade fresh check {sym}: {type(e).__name__}: {e}", c["mode"])
+        if not fresh:
+            notes.append(f"{sym}: " + ("price history unavailable, skipped to be safe" if fresh is None else
+                                       f"not a fresh pump (crossed 40% {since} min ago or was above it in the last 6 hours)"
+                                       if since is not None else "not a fresh pump (was above 40% earlier)"))
             continue
         if c["fade_max_per_day"] and opened_today(c["mode"]) >= c["fade_max_per_day"]:      # 0 = no limit
             notes.append(f"{sym}: today's limit of {c['fade_max_per_day']} fade shorts is used")
@@ -173,7 +281,9 @@ def run(snap=None):
                               "No profit target and no moving stop: the test found holding to the time limit worked best."],
                        **{k: v.format(**f) for k, v in SETUP.items()})
             plan = journal.make_plan(sym, "crypto", sig, price, notional, risk_usd, eq, c)
-            plan["context"] = dict(rise_24h=round(x["rise"], 3), volume_rank=x["rank"], listed_days=x["age_days"])
+            plan["context"] = dict(rise_24h=round(x["rise"], 3), volume_rank=x["rank"], listed_days=x["age_days"],
+                                   minutes_since_cross=since, fade_open_before=n_open, btc_above_200d=reg.get("above200"),
+                                   btc_90d=reg.get("r90"))
             if c["mode"] == "live":                                  # real money waits for the user's APPROVE
                 sb._exec("INSERT INTO swing_pending(ts,symbol,cls,kind,side,qty,ref_price,stop_pct,atr_pct,risk_usd,"
                          "notional,status,note,plan) VALUES (?,?,?,?,?,?,?,?,?,?,?,'waiting',?,?)",
@@ -188,7 +298,9 @@ def run(snap=None):
         except Exception as e:
             sb.event("error", sym, f"fade {sym}: {type(e).__name__}: {e}", c["mode"])
     last = dict(ts=time.time(), mode=c["mode"], candidates=cands[:10], opened=opened, notes=notes[:10],
-                today=opened_today(c["mode"]), max_per_day=c["fade_max_per_day"], halts=stops)
+                today=opened_today(c["mode"]), max_per_day=c["fade_max_per_day"], halts=stops, regime=reg,
+                open_now=sum(1 for p in sb.open_positions(c["mode"]) if p["kind"] == "fade"), max_open=c["fade_max_open"],
+                bounce_watch=watch)
     db.set_setting("swing_fade_last", json.dumps(last))
     return last
 
