@@ -6,7 +6,7 @@ its records and starts the next job (.github/workflows/bot.yml).
   records       state/swing.db, stored in the repository ENCRYPTED (state/swing.db.enc, key = secret STATE_KEY)
 
 Secrets (GitHub > Settings > Secrets and variables > Actions): BINGX_API_KEY, BINGX_SECRET_KEY, STATE_KEY,
-optional NTFY_TOPIC (phone alerts via the ntfy app), optional DASH_PASSWORD (the phone page, docs/: GitHub Pages). Variable BOT_MODE: paper or demo (default demo).
+optional NTFY_TOPIC (phone alerts via the ntfy app), optional DASH_PASSWORD (the phone page: branch phone-page on GitHub Pages, every 3 min). Variable BOT_MODE: paper or demo (default demo).
 LIVE is refused here on purpose: real-money trades need the user's APPROVE, which only the local app offers.
 The public log prints no trades, balances or keys; details are in the encrypted records and the phone alerts.
 """
@@ -32,6 +32,8 @@ import swing_fade_live                                  # noqa: E402
 
 INTERVAL = int(os.environ.get("SCAN_SECONDS", 120))
 RUN_MINUTES = float(os.environ.get("RUN_MINUTES", 340))
+PAGE_SECONDS = int(os.environ.get("PAGE_SECONDS", 180))         # the phone page (branch phone-page)
+SAVE_SECONDS = 1800                                             # records at least this often, and at every real change
 
 
 def log(msg):
@@ -61,7 +63,7 @@ def signature():
     c = sqlite3.connect(STATE)
     try:
         parts = []
-        for sql in ("SELECT id,status,stop,exit,pnl,mfe,mae FROM swing_positions",
+        for sql in ("SELECT id,status,stop,exit,pnl FROM swing_positions",       # not mfe/mae: they move every scan
                     "SELECT id,status FROM swing_pending", "SELECT id,review,note FROM swing_journal",
                     "SELECT MAX(id) FROM swing_events"):
             try:
@@ -85,12 +87,6 @@ def save(reason):
                     "-in", str(tmp), "-out", str(ENC)], check=True)
     tmp.unlink()
     subprocess.run(["git", "add", str(ENC)], check=True, cwd=HERE)
-    try:                                                                # the phone page (encrypted, docs/data.json)
-        import dashboard
-        if dashboard.write():
-            subprocess.run(["git", "add", str(dashboard.OUT)], check=True, cwd=HERE)
-    except Exception as e:
-        log(f"phone page error: {type(e).__name__}")
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=HERE).returncode == 0:
         return
     subprocess.run(["git", "commit", "-q", "-m", f"records: {reason}"], check=True, cwd=HERE)
@@ -112,7 +108,7 @@ def main():
         log(f"BingX demo connected; hedge mode {'on' if t.get('hedge_mode') else 'OFF (needed for shorts)'}")
     log(f"bot started, mode {mode.upper()}, checking every {INTERVAL}s for {RUN_MINUTES:.0f} minutes")
     end = time.time() + RUN_MINUTES * 60
-    last_sig, last_save, scans, errors = signature(), time.time(), 0, 0
+    last_sig, last_save, scans, errors, last_page = signature(), time.time(), 0, 0, 0.0
     while time.time() < end:
         t0 = time.time()
         try:
@@ -129,12 +125,19 @@ def main():
             if os.environ.get("DEBUG_TRACE"):
                 traceback.print_exc()
         sig = signature()
-        if sig != last_sig or time.time() - last_save > 3600:
+        if sig != last_sig or time.time() - last_save > SAVE_SECONDS:
             try:
-                save("trade activity" if sig != last_sig else "hourly")
+                save("trade activity" if sig != last_sig else "regular")
                 last_sig, last_save = sig, time.time()
             except Exception as e:
                 log(f"save error: {type(e).__name__}")
+        if time.time() - last_page > PAGE_SECONDS:
+            last_page = time.time()
+            try:
+                import dashboard
+                dashboard.publish()
+            except Exception as e:
+                log(f"phone page error: {type(e).__name__}")
         if scans and scans % 30 == 0:
             log(f"alive: {scans} scans, {errors} errors")
         time.sleep(max(5, INTERVAL - (time.time() - t0)))

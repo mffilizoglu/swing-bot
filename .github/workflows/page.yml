@@ -2,7 +2,7 @@ name: phone-page
 
 # Fills the phone page (docs/data.json) from the last saved records plus live BingX prices, without trading.
 # Every 20 minutes (open trades' gains stay fresh), and by hand (Actions > phone-page > Run workflow).
-# The bot also refreshes it at every save (after every trade).
+# The running bot publishes it every 3 minutes itself; this is the backup.
 on:
   workflow_dispatch:
   schedule:
@@ -31,7 +31,7 @@ jobs:
 
       - run: pip install -q -r requirements.txt
 
-      - name: Build the encrypted page data
+      - name: Build and publish the encrypted page (branch phone-page)
         env:
           STATE_KEY: ${{ secrets.STATE_KEY }}
           DASH_PASSWORD: ${{ secrets.DASH_PASSWORD }}
@@ -39,15 +39,7 @@ jobs:
           BINGX_SECRET_KEY: ${{ secrets.BINGX_SECRET_KEY }}
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY -in state/swing.db.enc -out state/swing.db
-          COMPASS_DB=state/swing.db python -c "import dashboard; print('written' if dashboard.write() else 'no DASH_PASSWORD')"
-          rm -f state/swing.db
-
-      - name: Publish
-        run: |
           git config user.name "swing-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/data.json
-          git diff --cached --quiet && exit 0
-          git commit -q -m "phone page: refresh"
-          for i in 1 2 3; do git push -q && exit 0; git pull -q --rebase; done
-          exit 1
+          COMPASS_DB=state/swing.db python -c "import dashboard; print('published' if dashboard.publish() else 'no DASH_PASSWORD')"
+          rm -f state/swing.db

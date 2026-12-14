@@ -1,5 +1,8 @@
 """The phone page (docs/index.html on GitHub Pages): an ENCRYPTED summary of the bot's records, docs/data.json.
 
+It lives on its own branch, phone-page (GitHub Pages serves that branch), rewritten as ONE commit each time with
+--force, so the every-few-minutes updates never pile up history. publish() does that; the bot calls it every 3 min.
+
 The repository is public, so the summary is encrypted with the user's own password (secret DASH_PASSWORD):
 AES-256-GCM, key from PBKDF2-HMAC-SHA256 (600,000 rounds, random salt). The page asks for the password and
 decrypts in the phone's browser (WebCrypto); the password never leaves the phone. Without DASH_PASSWORD
@@ -8,6 +11,7 @@ nothing is written.
 import base64
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -15,7 +19,8 @@ import db
 import swingbot
 
 HERE = Path(__file__).parent
-OUT = HERE / "docs" / "data.json"
+OUT = HERE / "state" / "page_data.json"          # local only (state/ holds no other plain files in git)
+BRANCH = "phone-page"
 ROUNDS = 600_000
 START_BALANCE = 100000.0                     # BingX demo accounts start with 100,000 VST
 
@@ -92,3 +97,19 @@ def write():
     tmp.write_text(json.dumps(encrypt(build(), pw)), encoding="utf-8")
     os.replace(tmp, OUT)
     return OUT
+
+
+def publish():
+    """Writes the data and force-pushes the branch phone-page = index.html + data.json, one commit, no history.
+    Returns True when pushed. Uses the repository's own git credentials; never touches the working tree."""
+    if not write():
+        return False
+    git = lambda *a, inp=None: subprocess.run(["git", *a], cwd=HERE, input=inp, capture_output=True, text=True, check=True).stdout.strip()
+    blobs = dict([("index.html", git("hash-object", "-w", str(HERE / "docs" / "index.html"))),
+                 ("data.json", git("hash-object", "-w", str(OUT)))])
+    blobs[".nojekyll"] = git("hash-object", "-w", "--stdin", inp="")
+    tree = git("mktree", "-z", inp="".join(f"100644 blob {h}\t{n}\0" for n, h in sorted(blobs.items())))
+    commit = git("commit-tree", tree, "-m", "phone page")
+    subprocess.run(["git", "push", "-q", "-f", "origin", f"{commit}:refs/heads/{BRANCH}"], cwd=HERE, check=True,
+                   capture_output=True)
+    return True

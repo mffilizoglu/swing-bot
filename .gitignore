@@ -3,3 +3,5 @@
 *.copy
 state/swing.db
 __pycache__/
+state/page_data.json
+*.tmp
