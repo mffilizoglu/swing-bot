@@ -5,7 +5,9 @@
   ENTRY    short at the market right away
   STOP     30% above entry, placed on the exchange with the order (wide on purpose: a coin that just rose
            40% swings hard; 15-20% stops were hit too often in the test)
-  EXIT     whichever comes first: the stop, or 6 hours after entry (closed at the market)
+  EXIT     whichever comes first: the stop, or 5 hours after entry (closed at the market). 14 Dec 2026: 6h -> 5h at
+           the user's request for a 4-6h window; after fees and funding 5h was +4.24%/+1.33% per trade (2022-23/2024-26)
+           vs 6h +3.68%/+1.33%; 8h, 12h, 24h and 'close on a bounce after 4h' were not better. Small differences.
   SIZE     the position is 3% of the account (= about 0.9% of the account lost if the stop is hit),
            and never more than 1% at risk
   LIMITS   no daily limit (13 Dec 2026: the 2/day cap halved profit, +1.9% vs +3.9%/yr, same -10% worst fall); one position per coin; the bot's halts apply
@@ -38,7 +40,7 @@ import db
 import swingbot as sb
 import swing_journal as journal
 
-FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=6.0, fade_position_pct=0.03,
+FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=5.0, fade_position_pct=0.03,
                      fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30,
                      fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True, fade_max_spread=0.02)
 _REGIME = {}
@@ -48,7 +50,7 @@ RULES_SINCE = 1797249600                               # 14 Dec 2026 12:00 UTC: 
 SETUP = dict(
     thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
            "over the next few hours than keep going.",
-    assumption="Part of the pump reverses within 6 hours. PLANNED CLOSE: {close}, 6 hours after entry, at the market, "
+    assumption="Part of the pump reverses within a few hours. PLANNED CLOSE: {close}, {hold:g} hours after entry, at the market, "
                "win or lose (earlier only if the stop is hit). In the test the price was usually lowest about 3 hours in "
                "(half the trades reached +10% or more); about 2 of 3 trades won. No profit target and no partial close: "
                "closing half at +10/15/20% won more often but earned less (+1.4/1.7/1.7% vs +1.85% per trade, "
@@ -340,7 +342,8 @@ def run(snap=None):
             risk_usd = notional * c["fade_stop"]
             due = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=float(c["fade_hold_hours"]))
             f = dict(sym=sym.replace("-USDT", ""), rise=100 * x["rise"],
-                     close=f"{due:%d %b %H:%M} UTC ({due + dt.timedelta(hours=3):%H:%M} Turkey time)")
+                     close=f"{due:%d %b %H:%M} UTC ({due + dt.timedelta(hours=3):%H:%M} Turkey time)",
+                     hold=float(c["fade_hold_hours"]))
             sig = dict(side="SHORT", kind="fade", setup="fade", stop_pct=c["fade_stop"],
                        why=f"up {100 * x['rise']:.0f}% in 24h (volume rank {x['rank']}): fade the pump",
                        expected=sb._expected("fade"), time_limit_h=c["fade_hold_hours"],
