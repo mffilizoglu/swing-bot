@@ -94,6 +94,7 @@
       ' &middot; open <b>' + (F.open_now || 0) + ' / ' + (F.max_open || 4) + '</b> &middot; last scan ' + (F.last_scan ? dur(now - F.last_scan) + ' ago' : '--') +
       (F.score ? '<br>Scorecard: <b class="' + (F.score.state === 'warning' ? 'r' : F.score.state === 'ok' ? 'g' : '') + '">' + esc(F.score.text) + '</b>' : '') +
       ((F.halts || []).length ? '<br><b class="r">Halted: ' + esc(F.halts.join('; ')) + '</b>' : '') +
+      ((F.watching || []).length ? '<br>Watching for weakness: <b>' + F.watching.map(function(w){ return name(w.symbol) + (w.since != null ? ' (' + w.since + ' min)' : ''); }).join(', ') + '</b>' : '') +
       ((F.candidates || []).length ? '<br><span class="dim">Up 40%+ now: ' + F.candidates.map(function(x){ return name(x.symbol) + ' ' + pct(x.rise, 0); }).join(', ') + '</span>' : '') +
       ((F.notes || []).length ? '<details><summary>why not traded</summary><div class="dim">' + F.notes.map(esc).join('<br>') + '</div></details>' : '') + '</div>';
 

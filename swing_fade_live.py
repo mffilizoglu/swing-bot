@@ -2,9 +2,15 @@
 
   WHO      smaller coins: BingX USDT perpetuals ranked 51-200 by 24h volume, listed 30+ days
   TRIGGER  up >= 40% over the last 24 hours (checked every 5 minutes)
-  ENTRY    short at the market right away
-  STOP     30% above entry, placed on the exchange with the order (wide on purpose: a coin that just rose
-           40% swings hard; 15-20% stops were hit too often in the test)
+  ENTRY    (14 Dec 2026, the user's idea: WAIT FOR WEAKNESS) after a fresh crossing, watch the coin for 1 hour; short
+           when a closed 5-minute candle ends 3%+ below the highest price since the crossing. No such drop within
+           1 hour = no trade (about 1 pump in 6).
+  STOP     10% above the pump's high since the crossing (about 13% above entry), never more than 30% above entry,
+           placed on the exchange with the order.
+           Test (5-min candles, after fees and funding), 2022-23 / 2024-26, vs shorting at once with a 30% stop:
+           account +10.3% / +12.3% (was +9.6% / +12.6%), worst drop -1.7% / -4.1% (was -2.1% / -5.1%),
+           trades losing more than 25%: 0.5% (was 7.4%). Same profit, far fewer disasters. Waiting for 5% or for
+           2-6 hours, and pausing after a bad streak of trades (10/20/40 trades, 14/30 days), were all worse.
   EXIT     whichever comes first: the stop, or 5 hours after entry (closed at the market). 14 Dec 2026: 6h -> 5h at
            the user's request for a 4-6h window; after fees and funding 5h was +4.24%/+1.33% per trade (2022-23/2024-26)
            vs 6h +3.68%/+1.33%; 8h, 12h, 24h and 'close on a bounce after 4h' were not better. Small differences.
@@ -42,10 +48,12 @@ import swing_journal as journal
 
 FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=5.0, fade_position_pct=0.03,
                      fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30,
-                     fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True, fade_max_spread=0.02)
+                     fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True, fade_max_spread=0.02,
+                     fade_weak_drop=0.03, fade_weak_minutes=60, fade_stop_above_high=0.10)
 _REGIME = {}
 _INFO = {}                                          # per symbol: pump speed from the last fresh_cross
-RULES_SINCE = 1797249600                               # 14 Dec 2026 12:00 UTC: the current rule set (scorecard)
+RULES_SINCE = 1797267274                               # 14 Dec 2026: wait-for-weakness entry (the scorecard counts from here)
+WATCH_KEY = "swing_fade_watch"                         # coins that crossed 40% and are watched for weakness
 
 SETUP = dict(
     thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
@@ -55,11 +63,11 @@ SETUP = dict(
                "(half the trades reached +10% or more); about 2 of 3 trades won. No profit target and no partial close: "
                "closing half at +10/15/20% won more often but earned less (+1.4/1.7/1.7% vs +1.85% per trade, "
                "2024-26), because the big drops are what pay for the stopped trades. Only the total over many trades counts.",
-    entry_reason="At the market within 30 minutes of the 24-hour rise passing 40% (checked every 2 minutes), "
-                 "a fresh pump only, with fewer than 4 fade shorts open and no steady bull market.",
-    stop_reason="30% above entry: wide on purpose. A coin that just rose 40% swings 10-20% in an hour; tighter stops "
-                "were hit too often in the test. If it rises another 30%, this pump is not fading.",
-    invalidation="Price 30% above entry: the pump is still running.",
+    entry_reason="A fresh pump (the 24-hour rise passed 40% {waited} minutes before entry), then the first sign of weakness: "
+                 "a 5-minute close {drop:.1f}% below the pump's high of {high:.6g}. Fewer than 4 fade shorts open, no steady bull market.",
+    stop_reason="10% above the pump's high ({stop:.6g}, {stop_pct:.1f}% above entry). If the price goes 10% past the top, "
+                "the pump is still running. Tighter than the old 30% stop: in the test the big losses nearly disappeared.",
+    invalidation="Price 10% above the pump's high: the pump is still running.",
 )
 
 
@@ -140,9 +148,39 @@ def fresh_cross(sym, thr, minutes):
         first = t
     gap_ok = all(not a for t, a in above if first - 6 * 3600e3 <= t < first)
     k4 = bisect.bisect_right(times, bars[-1][0] - 4 * 3600e3) - 1
-    _INFO[sym] = dict(up4h=round(bars[-1][1] / bars[k4][1] - 1, 3) if k4 >= 0 else None)
+    _INFO[sym] = dict(up4h=round(bars[-1][1] / bars[k4][1] - 1, 3) if k4 >= 0 else None, first=first)
     since = (now - first) / 60e3
     return bool(gap_ok and since <= minutes + 5), round(since)          # +5: the 5-minute candle's own length
+
+
+def weakness(sym, first_ms, drop, minutes):
+    """The entry signal, as tested: among the 5-minute candles AFTER the crossing candle, the first closed one that
+    ends `drop` below the highest high so far, within `minutes`. Returns dict(signal, expired, high, drop, waited)."""
+    now = time.time() * 1000
+    rows = bingx.public("/openApi/swap/v3/quote/klines", symbol=sym, interval="5m", startTime=int(first_ms),
+                        limit=40) or []
+    bars = sorted((int(r["time"]), float(r["high"]), float(r["close"])) for r in rows)
+    after = [b for b in bars if b[0] > first_ms]
+    n = int(minutes // 5)
+    closed = [b for b in after if b[0] + 300e3 <= now][:n]
+    hh = 0.0
+    for t, hi, cl in closed:
+        hh = max(hh, hi)
+        if cl <= hh * (1 - drop):
+            high = max([hi for _, hi, _ in after] or [hh])
+            return dict(signal=True, expired=False, high=high, drop=1 - cl / hh, waited=round((t + 300e3 - first_ms) / 60e3))
+    high = max([hi for _, hi, _ in after] or [0.0]) or None
+    return dict(signal=False, expired=len(closed) >= n or now - first_ms > (minutes + 15) * 60e3, high=high, drop=None,
+                waited=round((now - first_ms) / 60e3))
+
+
+def _watch(data=None):
+    if data is None:
+        try:
+            return json.loads(db.get_setting(WATCH_KEY) or "{}")
+        except ValueError:
+            return {}
+    db.set_setting(WATCH_KEY, json.dumps(data))
 
 
 def bounce_watch(c, con, tic):
@@ -293,12 +331,13 @@ def run(snap=None):
         watch = []
         sb.event("error", None, f"bounce watch: {type(e).__name__}: {e}", c["mode"])
     opened, notes = [], []
+    watch_list = _watch()
     for x in cands:
         sym = x["symbol"]
         if x["too_new"]:
             notes.append(f"{sym}: listed only {x['age_days']} days ago (the test covered coins with history)")
             continue
-        if sym in held or sym in waiting:
+        if sym in held or sym in waiting or sym in watch_list:
             continue
         if stops:
             notes.append(f"{sym}: no new trades ({'; '.join(stops)})")
@@ -316,66 +355,111 @@ def run(snap=None):
         except Exception as e:
             fresh, since = None, None
             sb.event("error", sym, f"fade fresh check {sym}: {type(e).__name__}: {e}", c["mode"])
+        if fresh and sym in watch_list:
+            continue
         if fresh:
-            bk = book(sym)
-            if bk.get("spread") is not None and bk["spread"] > c["fade_max_spread"]:
-                notes.append(f"{sym}: order book too thin (bid-ask gap {100 * bk['spread']:.1f}%), skipped")
-                continue
+            watch_list[sym] = dict(first=(_INFO.get(sym) or {}).get("first"), x=x, since=since, n_open=n_open,
+                                   up4h=(_INFO.get(sym) or {}).get("up4h"), added=time.time())
+            notes.append(f"{sym}: fresh pump, watching for weakness (a 5-min close {100 * c['fade_weak_drop']:.0f}% below "
+                         f"its high, within {c['fade_weak_minutes']} min)")
+            continue
         if not fresh:
             notes.append(f"{sym}: " + ("price history unavailable, skipped to be safe" if fresh is None else
                                        f"not a fresh pump (crossed 40% {since} min ago or was above it in the last 6 hours)"
                                        if since is not None else "not a fresh pump (was above 40% earlier)"))
             continue
+    for sym, w in list(watch_list.items()):                    # the watched coins: open on the first weakness
+        x, since, n_open = w["x"], w.get("since"), w.get("n_open")
+        if sym in held or sym in waiting or not w.get("first"):
+            watch_list.pop(sym, None)
+            continue
+        try:
+            wk = weakness(sym, w["first"], c["fade_weak_drop"], c["fade_weak_minutes"])
+        except Exception as e:
+            sb.event("error", sym, f"fade weakness check {sym}: {type(e).__name__}: {e}", c["mode"])
+            continue
+        if not wk["signal"]:
+            if wk["expired"]:
+                watch_list.pop(sym, None)
+                sb.event("watch", sym, f"{sym}: no sign of weakness within {c['fade_weak_minutes']} min of the pump "
+                                       f"(high {wk['high']}): not traded", c["mode"])
+            else:
+                notes.append(f"{sym}: watching for weakness ({wk['waited']} of {c['fade_weak_minutes']} min, high {wk['high']})")
+            continue
+        watch_list.pop(sym, None)                               # one decision per pump
+        if stops:
+            notes.append(f"{sym}: weakness, but no new trades ({'; '.join(stops)})")
+            continue
+        if c["fade_bull_pause"] and reg.get("steady_bull"):
+            continue
+        n_open = sum(1 for p in sb.open_positions(c["mode"]) if p["kind"] == "fade")
+        if c["fade_max_open"] and n_open >= c["fade_max_open"]:
+            notes.append(f"{sym}: weakness, but {n_open} fade shorts already open (max {c['fade_max_open']})")
+            continue
+        bk = book(sym)
+        if bk.get("spread") is not None and bk["spread"] > c["fade_max_spread"]:
+            notes.append(f"{sym}: order book too thin (bid-ask gap {100 * bk['spread']:.1f}%), skipped")
+            continue
+        _INFO[sym] = dict(up4h=w.get("up4h"))
         if c["fade_max_per_day"] and opened_today(c["mode"]) >= c["fade_max_per_day"]:      # 0 = no limit
             notes.append(f"{sym}: today's limit of {c['fade_max_per_day']} fade shorts is used")
             continue
         try:
             m = meta(sym, con)
             price = bingx.last_price(sym)
+            high = max(wk["high"] or price, price)
+            stop_pct = min(c["fade_stop"], high * (1 + c["fade_stop_above_high"]) / price - 1)
             used = sum(p["notional"] for p in sb.open_positions(c["mode"]))
-            notional = min(eq * c["fade_position_pct"], eq * c["fade_max_risk"] / c["fade_stop"], eq * c["max_leverage"] - used)
+            notional = min(eq * c["fade_position_pct"], eq * c["fade_max_risk"] / stop_pct, eq * c["max_leverage"] - used)
             qty = sb._round_down(notional / price, m["qp"])
             if qty < m["min_qty"] or qty * price < m["min_usdt"]:
                 notes.append(f"{sym}: below BingX's minimum order size")
                 continue
             notional = qty * price
-            risk_usd = notional * c["fade_stop"]
+            risk_usd = notional * stop_pct
             due = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=float(c["fade_hold_hours"]))
             f = dict(sym=sym.replace("-USDT", ""), rise=100 * x["rise"],
                      close=f"{due:%d %b %H:%M} UTC ({due + dt.timedelta(hours=3):%H:%M} Turkey time)",
-                     hold=float(c["fade_hold_hours"]))
-            sig = dict(side="SHORT", kind="fade", setup="fade", stop_pct=c["fade_stop"],
+                     hold=float(c["fade_hold_hours"]), waited=wk["waited"], drop=100 * wk["drop"], high=high,
+                     stop=price * (1 + stop_pct), stop_pct=100 * stop_pct)
+            sig = dict(side="SHORT", kind="fade", setup="fade", stop_pct=stop_pct,
                        why=f"up {100 * x['rise']:.0f}% in 24h (volume rank {x['rank']}): fade the pump",
                        expected=sb._expected("fade"), time_limit_h=c["fade_hold_hours"],
-                       exits=[f"STOP at {price * (1 + c['fade_stop']):.6g} ({c['fade_stop']:.0%} above entry): "
+                       exits=[f"STOP at {price * (1 + stop_pct):.6g} ({stop_pct:.1%} above entry, 10% above the pump's high): "
                               f"a full planned loss of ${risk_usd:,.0f} (1R).",
                               f"TIME: closed at the market at {f['close']}, {c['fade_hold_hours']:g} hours after entry, "
                               f"win or lose.",
-                              "No profit target, no partial close, no moving stop: all tested (swing_scenarios), all earned "
+                              "No profit target, no partial close, no moving stop: all tested (swing_scenarios, 14 Dec "
+                              "re-test: closing at +1/2/3% won 76-92% of trades but lost money on average), all earned "
                               "less than holding to the time limit."],
                        **{k: v.format(**f) for k, v in SETUP.items()})
             plan = journal.make_plan(sym, "crypto", sig, price, notional, risk_usd, eq, c)
             plan["context"] = dict(rise_24h=round(x["rise"], 3), volume_rank=x["rank"], listed_days=x["age_days"],
                                    minutes_since_cross=since, fade_open_before=n_open, btc_above_200d=reg.get("above200"),
                                    btc_90d=reg.get("r90"), up_last_4h=(_INFO.get(sym) or {}).get("up4h"),
-                                   spread=bk.get("spread"), funding=bk.get("funding"), funding_hours=bk.get("funding_hours"))
+                                   spread=bk.get("spread"), funding=bk.get("funding"), funding_hours=bk.get("funding_hours"),
+                                   entry="weakness", minutes_waited=wk["waited"], pump_high=high, drop_from_high=round(wk["drop"], 4),
+                                   stop_pct=round(stop_pct, 4))
             if c["mode"] == "live":                                  # real money waits for the user's APPROVE
                 sb._exec("INSERT INTO swing_pending(ts,symbol,cls,kind,side,qty,ref_price,stop_pct,atr_pct,risk_usd,"
                          "notional,status,note,plan) VALUES (?,?,?,?,?,?,?,?,?,?,?,'waiting',?,?)",
-                         (time.time(), sym, "crypto", "fade", "SHORT", qty, price, c["fade_stop"], None, risk_usd,
+                         (time.time(), sym, "crypto", "fade", "SHORT", qty, price, stop_pct, None, risk_usd,
                           notional, sig["why"], json.dumps(plan)))
                 sb.event("proposal", sym, f"APPROVAL NEEDED (fade, decide within minutes): SHORT {sym} at about "
-                                          f"{price:.6g}, stop 30% above, ${risk_usd:,.0f} at risk.", c["mode"], push=True)
+                                          f"{price:.6g}, stop {stop_pct:.0%} above, ${risk_usd:,.0f} at risk.", c["mode"], push=True)
             else:
                 sb._open(sym, "crypto", sig, price, qty, notional, risk_usd, None, c, client, plan=plan, meta=m)
             opened.append(sym)
             held.add(sym)
         except Exception as e:
             sb.event("error", sym, f"fade {sym}: {type(e).__name__}: {e}", c["mode"])
+    _watch(watch_list)
     last = dict(ts=time.time(), mode=c["mode"], candidates=cands[:10], opened=opened, notes=notes[:10],
                 today=opened_today(c["mode"]), max_per_day=c["fade_max_per_day"], halts=stops, regime=reg,
                 open_now=sum(1 for p in sb.open_positions(c["mode"]) if p["kind"] == "fade"), max_open=c["fade_max_open"],
-                bounce_watch=watch, score=score)
+                bounce_watch=watch, score=score,
+                watching=[dict(symbol=k, since=round((time.time() * 1000 - v["first"]) / 60e3) if v.get("first") else None)
+                          for k, v in watch_list.items()])
     db.set_setting("swing_fade_last", json.dumps(last))
     return last
 

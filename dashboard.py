@@ -71,7 +71,8 @@ def build():
         journal=journal, winds=s.get("winds"), kill=s.get("kill"),
         fade=dict(regime=fl.get("regime"), open_now=fl.get("open_now"), max_open=fl.get("max_open"), score=fl.get("score"),
                   candidates=fl.get("candidates"), notes=fl.get("notes"), last_scan=fl.get("ts"), halts=fl.get("halts"),
-                  bounce_watch=fl.get("bounce_watch"), hold_hours=hold),
+                  bounce_watch=fl.get("bounce_watch"), hold_hours=hold,
+                  watching=fl.get("watching")),
         events=[dict(ts=e["ts"], kind=e["kind"], text=e["text"]) for e in (s.get("events") or [])[:30]],
     )
 
