@@ -14,7 +14,10 @@ user's own limits. Everything adjustable lives in config.yaml under `swing:`.
            2020-26 on stocks (-0.54R/-0.31R), indexes (-1.15R/-0.86R) and commodities (-0.34R/0.00R); crypto shorts
            were barely positive (+0.05R) and took slots from better longs. 4 positions at 1.5% risk: both sides
            +6.6%/yr (worst fall -52%) and +22.7%/yr (-26%); longs only +16.4%/yr (-26%) and +28.6%/yr (-20%).
-           Shorting is left to the fade rule (swing_fade_live.py).
+           Shorting is left to the fade rule (swing_fade_live.py), with ONE exception:
+  CRYPTO SHORTS IN A BITCOIN BEAR (trend_crypto_bear_shorts): a coin below its 200-day may be shorted while BTC
+           itself is below its 200-day. Account test, longs only vs this added: 2018-21 +13.2% -> +26.8%/yr,
+           2022-26 +23.1% -> +27.4%/yr; worst fall -23.8%/-19.6% -> -22.3%/-22.5%.
   STOP     decided before the order: 2x the market's average daily range, between 1.5% and 15%
   SIZE     the stop costs 1.5% of the account (blow-off 0.75%); total exposure at most 2x; 4 positions
   LADDER   no trimming: the stop only moves up. +10% -> stop at entry, +15% -> +5%, +20% -> +10%,
@@ -43,7 +46,7 @@ DEFAULTS = dict(
     mode="paper", paper_capital=10000.0, risk_per_trade=0.015, blowoff_risk=0.0075, stop_pct=0.03,
     stop_atr_mult=2.0, stop_min=0.015, stop_max=0.15,
     max_leverage=2.0, max_positions=4, ladder=[[0.10, 0.0], [0.15, 0.05], [0.20, 0.10]], ladder_step=0.05,
-    halt_drawdown=0.15, halt_daily_loss=0.05, blowoff_enabled=False, blowoff_stretch=0.50, trend_shorts=False,
+    halt_drawdown=0.15, halt_daily_loss=0.05, blowoff_enabled=False, blowoff_stretch=0.50, trend_shorts=False, trend_crypto_bear_shorts=True,
     crypto_top=50, crypto_min_age_days=365, stock_min_cap=50e9, min_volume_usdt=300000,
     indexes=["NCSISP5002USD-USDT", "NCSINASDAQ1002USD-USDT", "NCSIDOWJONES2USD-USDT"],
     commodities=["NCCOGOLD2USD-USDT", "NCCOXAG2USD-USDT", "NCCO1OILWTI2USD-USDT", "NCCO1OILBRENT2USD-USDT"],
@@ -221,9 +224,11 @@ def signal(symbol, cls, ind, reg, c):
     if ind["cross_up"] and "LONG" in ways:
         return dict(side="LONG", kind="trend", stop_pct=sp, risk=c["risk_per_trade"],
                     why="above its 200-day average, and the 20-day EMA crossed above the 50-day EMA")
-    if ind["cross_down"] and "SHORT" in ways and c.get("trend_shorts"):
+    bear_crypto = cls == "crypto" and c.get("trend_crypto_bear_shorts") and (reg or {}).get("btc_up") is False
+    if ind["cross_down"] and "SHORT" in ways and (c.get("trend_shorts") or bear_crypto):
         return dict(side="SHORT", kind="trend", stop_pct=sp, risk=c["risk_per_trade"],
-                    why="below its 200-day average, and the 20-day EMA crossed below the 50-day EMA")
+                    why="below its 200-day average, and the 20-day EMA crossed below the 50-day EMA"
+                        + (", while Bitcoin is below its own 200-day average" if bear_crypto else ""))
     if c["blowoff_enabled"] and ind.get("stretch") is not None and ind["stretch"] > c["blowoff_stretch"] \
             and ind["break10"]:
         sp = min(0.15, max(c["stop_pct"], 3 * ind["atr_pct"]))
