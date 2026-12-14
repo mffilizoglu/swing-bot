@@ -9,14 +9,16 @@
   "avg_days": 28.9
  },
  "fade": {
-  "win": 66.8,
+  "win": 65.5,
   "avg_win_r": 0.34,
   "avg_loss_r": -0.46,
-  "exp_r": 0.078,
+  "exp_r": 0.063,
   "n": 380,
   "period": "2022-2026, 86 small coins (BingX ranks 51-200), 15-min candles, after costs",
   "avg_hours": 6,
-  "avg_move_pct": 2.34,
-  "note": "14 Dec 2026 rule: fresh pumps only, max 4 open, paused in a steady bull (swing_scenarios.py)"
+  "avg_move_pct": 1.88,
+  "note": "14 Dec 2026 rule (fresh, max 4 open, steady-bull pause), AFTER Binance funding paid by shorts (avg -0.46%/trade)",
+  "sd_move_pct": 14.53,
+  "avg_move_recent_pct": 1.26
  }
 }

@@ -10,6 +10,11 @@ user's own limits. Everything adjustable lives in config.yaml under `swing:`.
            2020-26 with 29-33% winners; taking every signal both ways regardless of the 200-day lost
            -7%/yr with a -52% fall; 8 or 12 positions traded more but earned less and fell deeper.)
            Blow-off shorts exist but are OFF: they short markets still above their 200-day average.
+  LONG ONLY (14 Dec 2026): trend SHORTS are off (trend_shorts). By market type, shorts lost in BOTH 2012-19 and
+           2020-26 on stocks (-0.54R/-0.31R), indexes (-1.15R/-0.86R) and commodities (-0.34R/0.00R); crypto shorts
+           were barely positive (+0.05R) and took slots from better longs. 4 positions at 1.5% risk: both sides
+           +6.6%/yr (worst fall -52%) and +22.7%/yr (-26%); longs only +16.4%/yr (-26%) and +28.6%/yr (-20%).
+           Shorting is left to the fade rule (swing_fade_live.py).
   STOP     decided before the order: 2x the market's average daily range, between 1.5% and 15%
   SIZE     the stop costs 1.5% of the account (blow-off 0.75%); total exposure at most 2x; 4 positions
   LADDER   no trimming: the stop only moves up. +10% -> stop at entry, +15% -> +5%, +20% -> +10%,
@@ -38,7 +43,7 @@ DEFAULTS = dict(
     mode="paper", paper_capital=10000.0, risk_per_trade=0.015, blowoff_risk=0.0075, stop_pct=0.03,
     stop_atr_mult=2.0, stop_min=0.015, stop_max=0.15,
     max_leverage=2.0, max_positions=4, ladder=[[0.10, 0.0], [0.15, 0.05], [0.20, 0.10]], ladder_step=0.05,
-    halt_drawdown=0.15, halt_daily_loss=0.05, blowoff_enabled=False, blowoff_stretch=0.50,
+    halt_drawdown=0.15, halt_daily_loss=0.05, blowoff_enabled=False, blowoff_stretch=0.50, trend_shorts=False,
     crypto_top=50, crypto_min_age_days=365, stock_min_cap=50e9, min_volume_usdt=300000,
     indexes=["NCSISP5002USD-USDT", "NCSINASDAQ1002USD-USDT", "NCSIDOWJONES2USD-USDT"],
     commodities=["NCCOGOLD2USD-USDT", "NCCOXAG2USD-USDT", "NCCO1OILWTI2USD-USDT", "NCCO1OILBRENT2USD-USDT"],
@@ -216,7 +221,7 @@ def signal(symbol, cls, ind, reg, c):
     if ind["cross_up"] and "LONG" in ways:
         return dict(side="LONG", kind="trend", stop_pct=sp, risk=c["risk_per_trade"],
                     why="above its 200-day average, and the 20-day EMA crossed above the 50-day EMA")
-    if ind["cross_down"] and "SHORT" in ways:
+    if ind["cross_down"] and "SHORT" in ways and c.get("trend_shorts"):
         return dict(side="SHORT", kind="trend", stop_pct=sp, risk=c["risk_per_trade"],
                     why="below its 200-day average, and the 20-day EMA crossed below the 50-day EMA")
     if c["blowoff_enabled"] and ind.get("stretch") is not None and ind["stretch"] > c["blowoff_stretch"] \
@@ -351,6 +356,7 @@ def _open(sym, cls, sig, price, qty, notional, risk_usd, atr_pct, c, client=None
     On the exchange: isolated margin (a position can never lose more than its own margin), the order, then a
     stop that is confirmed on the exchange; no confirmed stop = the position is closed at once."""
     stop = _price_at(price, sig["side"], -sig["stop_pct"])
+    signal_px = price                                        # the price when the decision was made
     if client is not None:
         pp = (meta or _pmeta(sym, c))["pp"]
         try:
@@ -386,13 +392,16 @@ def _open(sym, cls, sig, price, qty, notional, risk_usd, atr_pct, c, client=None
                                 f"closed at once.", c["mode"], push=True)
             return None
         _exec("UPDATE swing_positions SET stop_order_id=? WHERE id=?", (stop_id, pos_id))
+    slip = (price / signal_px - 1) * (1 if sig["side"] == "LONG" else -1) if signal_px else 0.0   # + = paid worse
     if plan:
+        plan.setdefault("context", {}).update(signal_price=signal_px, fill_price=price, slippage_pct=round(100 * slip, 3))
         try:
             journal.record_open(pos_id, c["mode"], plan, entry_price=price, stop_price=stop)
         except Exception as e:
             event("error", sym, f"journal: {e}", c["mode"])
     event("open", sym, f"Opened {sig['side']} {sym} at {price:.6g}, stop {stop:.6g} ({sig['stop_pct']:.1%}), "
-                       f"${notional:,.0f} exposure, ${risk_usd:,.0f} at risk. {sig['why']}.", c["mode"], push=True)
+                       f"${notional:,.0f} exposure, ${risk_usd:,.0f} at risk. {sig['why']}. Fill vs decision price: "
+                       f"{100 * slip:+.2f}% ({'worse' if slip > 0 else 'better or equal'}).", c["mode"], push=True)
     return pos_id
 
 

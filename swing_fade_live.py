@@ -19,6 +19,11 @@
              Fades lost 4 quarters in a row in the 2024 bull. Riding the pump (long) instead was a lottery:
              median trade -10%, all profit from 5 coins. Not used.
     Together, 2024-26: +1.85%/trade (was +0.43%), +5.4%/yr (was +3.8%), worst drop -3.1% (was -9.2%), every year positive.
+  ALSO 14 Dec 2026: funding. Pumped coins usually have NEGATIVE funding (shorts pay): -0.46%/trade on average,
+             so the expected result is +1.26%/trade (2024-26) after funding, not +1.85%. Skipping very negative
+             funding did not help (those trades still won after paying it). SPREAD: no entry if the order book's
+             bid-ask gap is over 2% (a broken book, not a tested idea). Every trade records pump speed, funding,
+             spread and slippage for the review. SCORECARD: live trades vs the test, warning on the phone if clearly worse.
   WATCH ONLY: PANIC BOUNCE (coin -35% in 24h while BTC -7%): logged, never traded. 7 events since 2022, 5 won;
              the 2022 half of the test lost. Collecting evidence.
 Test, 2022-2026 after costs: 58% winners, +0.57% price per trade (+0.019R), 4 of 5 years positive (2024 lost),
@@ -35,8 +40,10 @@ import swing_journal as journal
 
 FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=6.0, fade_position_pct=0.03,
                      fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30,
-                     fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True)
+                     fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True, fade_max_spread=0.02)
 _REGIME = {}
+_INFO = {}                                          # per symbol: pump speed from the last fresh_cross
+RULES_SINCE = 1797249600                               # 14 Dec 2026 12:00 UTC: the current rule set (scorecard)
 
 SETUP = dict(
     thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
@@ -130,6 +137,8 @@ def fresh_cross(sym, thr, minutes):
             break
         first = t
     gap_ok = all(not a for t, a in above if first - 6 * 3600e3 <= t < first)
+    k4 = bisect.bisect_right(times, bars[-1][0] - 4 * 3600e3) - 1
+    _INFO[sym] = dict(up4h=round(bars[-1][1] / bars[k4][1] - 1, 3) if k4 >= 0 else None)
     since = (now - first) / 60e3
     return bool(gap_ok and since <= minutes + 5), round(since)          # +5: the 5-minute candle's own length
 
@@ -155,6 +164,52 @@ def bounce_watch(c, con, tic):
                                   f"{100 * btc:.0f}%, price {px:.6g}, volume rank {rank}. Test: long, stop 25%, "
                                   f"close after 24h.", c["mode"])
     db.set_setting("swing_bounce_watch", json.dumps({k: v for k, v in seen.items() if v > time.time() - 3 * 86400}))
+    return out
+
+
+def book(sym):
+    """Bid-ask spread and the funding rate right now (for the safety check and the journal)."""
+    out = {}
+    try:
+        d = bingx.public("/openApi/swap/v2/quote/depth", symbol=sym, limit=5) or {}
+        bid, ask = float(d["bids"][0][0]), float(d["asks"][0][0])
+        out["spread"] = round((ask - bid) / ((ask + bid) / 2), 5)
+    except Exception:
+        out["spread"] = None
+    try:
+        p = bingx.public("/openApi/swap/v2/quote/premiumIndex", symbol=sym) or {}
+        out.update(funding=float(p.get("lastFundingRate") or 0), funding_hours=p.get("fundingIntervalHours"))
+    except Exception:
+        pass
+    return out
+
+
+def scorecard(c):
+    """Live fade trades (current rules) against the test: is the edge still there, or is it bad luck?"""
+    exp = sb._expected("fade") or {}
+    m0, sd = (exp.get("avg_move_recent_pct") or exp.get("avg_move_pct") or 0) / 100, (exp.get("sd_move_pct") or 15) / 100
+    rows = sb._rows("SELECT pnl, notional FROM swing_positions WHERE kind='fade' AND status='closed' AND mode=? AND entry_ts>=?",
+                    (c["mode"], RULES_SINCE))
+    mv = [r["pnl"] / r["notional"] for r in rows if r["notional"]]
+    n = len(mv)
+    out = dict(n=n, expected_pct=round(100 * m0, 2), avg_pct=round(100 * sum(mv) / n, 2) if n else None,
+               win_pct=round(100 * sum(1 for x in mv if x > 0) / n) if n else None, expected_win=exp.get("win"))
+    if n < 10:
+        out.update(state="early", text=f"{n} trades under the current rules: too early to judge (needs 10+, best 30-50).")
+    else:
+        z = (sum(mv) / n - m0) / (sd / n ** 0.5)
+        out["z"] = round(z, 2)
+        out["state"] = "warning" if z < -2 else "below" if z < -1 else "ok"
+        out["text"] = {"warning": f"WARNING: {n} trades averaged {out['avg_pct']:+.2f}% vs {out['expected_pct']:+.2f}% expected. "
+                                  f"That is worse than bad luck explains (z {z:.1f}): the edge may be gone. Review before trading on.",
+                       "below": f"Below the test ({out['avg_pct']:+.2f}% vs {out['expected_pct']:+.2f}% per trade over {n} trades), "
+                                f"but still within normal bad luck.",
+                       "ok": f"In line with the test: {out['avg_pct']:+.2f}% vs {out['expected_pct']:+.2f}% per trade over {n} trades."}[out["state"]]
+    prev = db.get_setting("swing_fade_score_state")
+    if out["state"] == "warning" and prev != "warning":
+        sb.event("warning", None, "FADE SCORECARD " + out["text"], c["mode"], push=True)
+    if out["state"] != prev:
+        db.set_setting("swing_fade_score_state", out["state"])
     return out
 
 
@@ -219,6 +274,10 @@ def run(snap=None):
     client = bingx.Client(c["mode"]) if c["mode"] in ("demo", "live") else None
     manage(c, client)
     sb.ensure_stops(c, client)                               # every position must have its stop on BingX
+    try:
+        score = scorecard(c)
+    except Exception as e:
+        score = dict(state="error", text=f"scorecard: {type(e).__name__}: {e}")
     con, tic = bingx.contracts(), bingx.tickers()
     cands = candidates(c, con, tic)
     eq = sb.equity(c, client)
@@ -255,6 +314,11 @@ def run(snap=None):
         except Exception as e:
             fresh, since = None, None
             sb.event("error", sym, f"fade fresh check {sym}: {type(e).__name__}: {e}", c["mode"])
+        if fresh:
+            bk = book(sym)
+            if bk.get("spread") is not None and bk["spread"] > c["fade_max_spread"]:
+                notes.append(f"{sym}: order book too thin (bid-ask gap {100 * bk['spread']:.1f}%), skipped")
+                continue
         if not fresh:
             notes.append(f"{sym}: " + ("price history unavailable, skipped to be safe" if fresh is None else
                                        f"not a fresh pump (crossed 40% {since} min ago or was above it in the last 6 hours)"
@@ -290,7 +354,8 @@ def run(snap=None):
             plan = journal.make_plan(sym, "crypto", sig, price, notional, risk_usd, eq, c)
             plan["context"] = dict(rise_24h=round(x["rise"], 3), volume_rank=x["rank"], listed_days=x["age_days"],
                                    minutes_since_cross=since, fade_open_before=n_open, btc_above_200d=reg.get("above200"),
-                                   btc_90d=reg.get("r90"))
+                                   btc_90d=reg.get("r90"), up_last_4h=(_INFO.get(sym) or {}).get("up4h"),
+                                   spread=bk.get("spread"), funding=bk.get("funding"), funding_hours=bk.get("funding_hours"))
             if c["mode"] == "live":                                  # real money waits for the user's APPROVE
                 sb._exec("INSERT INTO swing_pending(ts,symbol,cls,kind,side,qty,ref_price,stop_pct,atr_pct,risk_usd,"
                          "notional,status,note,plan) VALUES (?,?,?,?,?,?,?,?,?,?,?,'waiting',?,?)",
@@ -307,7 +372,7 @@ def run(snap=None):
     last = dict(ts=time.time(), mode=c["mode"], candidates=cands[:10], opened=opened, notes=notes[:10],
                 today=opened_today(c["mode"]), max_per_day=c["fade_max_per_day"], halts=stops, regime=reg,
                 open_now=sum(1 for p in sb.open_positions(c["mode"]) if p["kind"] == "fade"), max_open=c["fade_max_open"],
-                bounce_watch=watch)
+                bounce_watch=watch, score=score)
     db.set_setting("swing_fade_last", json.dumps(last))
     return last
 

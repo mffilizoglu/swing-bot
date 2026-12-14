@@ -1,0 +1,46 @@
+name: watchdog
+
+# Every hour, separately from the bot: is a bot run active, and were the records saved in the last 2.5 hours?
+# (The bot saves after every trade and at least hourly.) If not, a phone alert via ntfy. Open trades keep their
+# stops on BingX either way; what a stopped bot misses is the 6-hour close and new trades.
+on:
+  schedule:
+    - cron: "47 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the bot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          REPO: ${{ github.repository }}
+        run: |
+          last=$(gh api "repos/$REPO/commits?path=state/swing.db.enc&per_page=1" --jq '.[0].commit.committer.date')
+          age=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 60 ))
+          active=$(gh run list -R "$REPO" --workflow bot.yml --limit 10 --json status \
+                   --jq '[.[] | select(.status=="in_progress" or .status=="queued" or .status=="pending" or .status=="waiting")] | length')
+          echo "records saved $age min ago; active bot runs: $active"
+          problem=""
+          if [ "$active" -eq 0 ]; then problem="no bot run is active"; fi
+          if [ "$age" -gt 150 ]; then problem="${problem:+$problem; }records not saved for $age minutes"; fi
+          if [ -n "$problem" ]; then
+            echo "PROBLEM: $problem"
+            if [ -n "$NTFY_TOPIC" ]; then
+              curl -s -H "Title: SWING BOT STOPPED?" -H "Priority: high" \
+                -d "Problem: $problem. Open trades keep their stops on BingX, but 6-hour closes and new trades wait. Check github.com/$REPO/actions or ask Claude." \
+                "https://ntfy.sh/$NTFY_TOPIC" > /dev/null
+            fi
+            exit 1
+          fi
