@@ -1,9 +1,12 @@
 name: phone-page
 
-# Fills the phone page (docs/data.json) from the last saved records, without trading. The bot itself refreshes
-# the page at every save; this is for an immediate refresh by hand (Actions > phone-page > Run workflow).
+# Fills the phone page (docs/data.json) from the last saved records plus live BingX prices, without trading.
+# Every 20 minutes (open trades' gains stay fresh), and by hand (Actions > phone-page > Run workflow).
+# The bot also refreshes it at every save (after every trade).
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "7,27,47 * * * *"
 
 concurrency:
   group: phone-page
