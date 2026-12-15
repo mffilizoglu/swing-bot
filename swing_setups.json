@@ -9,16 +9,16 @@
   "avg_days": 28.9
  },
  "fade": {
-  "win": 58.8,
-  "avg_win_r": 0.67,
-  "avg_loss_r": -0.7,
-  "exp_r": 0.104,
-  "n": 541,
-  "period": "2022-2026, small coins (BingX ranks 51-200), 5-min candles, after costs",
+  "win": 62.1,
+  "avg_win_r": 0.7,
+  "avg_loss_r": -0.74,
+  "exp_r": 0.153,
+  "n": 486,
+  "period": "2022-2026, 123 coins (BingX ranks 1-200), 5-min candles, after costs",
   "avg_hours": 6,
-  "avg_move_pct": 1.39,
-  "note": "14 Dec 2026 rule: fresh pump, WAIT for a 3% drop from the high within 1h, stop 10% above the high, 5h hold",
-  "sd_move_pct": 11.53,
-  "avg_move_recent_pct": 1.01
+  "avg_move_pct": 2.05,
+  "note": "15 Dec 2026 rule: ranks 1-200, fresh pump, 3% drop from the high within 1h, stop 10% above the high, 5h hold, max 4 open, steady-bull pause",
+  "sd_move_pct": 11.93,
+  "avg_move_recent_pct": 1.64
  }
 }

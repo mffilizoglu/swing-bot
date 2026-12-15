@@ -1,6 +1,10 @@
 """FADE THE PUMP, live rule for the swing bot (13 Dec 2026). Research: swing_fade_tf.py, swing_fade_check.py.
 
-  WHO      smaller coins: BingX USDT perpetuals ranked 51-200 by 24h volume, listed 30+ days
+  WHO      BingX USDT perpetuals ranked 1-200 by 24h volume, listed 30+ days. Until 15 Dec 2026 only ranks 51-200: but
+           the rank is taken DURING the pump, when volume explodes, so that limit dropped 54% of the tested pumps (only
+           20% of them were top-50 size two days before). Live rules, 2022-23 / 2024-26: account +13.3% / +16.6% with
+           no limit, +10.0% / +8.1% with it; worst drop -1.2% / -2.7% vs -1.0% / -3.8%. LATE entries (still up 40%+,
+           crossed over an hour ago) stay out: +0.76% / +0.23% per trade, and they doubled the worst drop or more.
   TRIGGER  up >= 40% over the last 24 hours (checked every 5 minutes)
   ENTRY    (14 Dec 2026, the user's idea: WAIT FOR WEAKNESS) after a fresh crossing, watch the coin for 1 hour; short
            when a closed 5-minute candle ends 3%+ below the highest price since the crossing. No such drop within
@@ -47,7 +51,7 @@ import swingbot as sb
 import swing_journal as journal
 
 FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=5.0, fade_position_pct=0.03,
-                     fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=50, fade_rank_to=200, fade_min_age_days=30,
+                     fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=0, fade_rank_to=200, fade_min_age_days=30,
                      fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True, fade_max_spread=0.02,
                      fade_weak_drop=0.03, fade_weak_minutes=60, fade_stop_above_high=0.10)
 _REGIME = {}
@@ -56,7 +60,7 @@ RULES_SINCE = 1797267274                               # 14 Dec 2026: wait-for-w
 WATCH_KEY = "swing_fade_watch"                         # coins that crossed 40% and are watched for weakness
 
 SETUP = dict(
-    thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, smaller coins more often give some of it back "
+    thesis="{sym} is up {rise:.0f}% in 24 hours. After a jump this big, coins more often give some of it back "
            "over the next few hours than keep going.",
     assumption="Part of the pump reverses within a few hours. PLANNED CLOSE: {close}, {hold:g} hours after entry, at the market, "
                "win or lose (earlier only if the stop is hit). In the test the price was usually lowest about 3 hours in "
@@ -89,7 +93,7 @@ def meta(sym, con=None):
 
 
 def candidates(c, con=None, tic=None):
-    """The smaller coins up at least fade_pump over 24h right now: [(symbol, rise, rank)]."""
+    """The coins (by volume rank) up at least fade_pump over 24h right now: [(symbol, rise, rank)]."""
     con, tic = con or bingx.contracts(), tic or bingx.tickers()
     now = time.time() * 1000
     ok = [s for s, r in con.items() if str(r.get("apiStateOpen")).lower() == "true" and r.get("status") == 1
