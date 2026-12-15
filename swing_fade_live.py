@@ -18,7 +18,12 @@
   EXIT     whichever comes first: the stop, or 5 hours after entry (closed at the market). 14 Dec 2026: 6h -> 5h at
            the user's request for a 4-6h window; after fees and funding 5h was +4.24%/+1.33% per trade (2022-23/2024-26)
            vs 6h +3.68%/+1.33%; 8h, 12h, 24h and 'close on a bounce after 4h' were not better. Small differences.
-  SIZE     the position is 3% of the account (= about 0.9% of the account lost if the stop is hit),
+  SIZE     by PUMP SPEED since 15 Dec 2026: 4% of the account when the coin rose 10%+ in the last hour before entry,
+           2% when slower (or when the speed cannot be read). Was a flat 3%. Fast pumps earned money every year 2022-26
+           (90% range +2.1% to +4.9% per trade), slow ones about zero. 2022-23 / 2024-26: account +16.5% / +21.9% vs
+           +13.8% / +16.8% flat, same average size, worst drop -1.4% / -3.1% vs -1.1% / -2.6%; every cut-off from 5% to
+           15% worked. 22 other facts (volume, buyers' share, funding, hour, BTC...) did not help. A full stop costs
+           about 0.3-0.6% of the account,
            and never more than 1% at risk
   LIMITS   no daily limit (13 Dec 2026: the 2/day cap halved profit, +1.9% vs +3.9%/yr, same -10% worst fall); one position per coin; the bot's halts apply
            (kill switch, 15% below peak, 5% lost today); total exposure within max_leverage
@@ -53,6 +58,7 @@ import swing_journal as journal
 FADE_DEFAULTS = dict(fade_enabled=True, fade_pump=0.40, fade_stop=0.30, fade_hold_hours=5.0, fade_position_pct=0.03,
                      fade_max_risk=0.01, fade_max_per_day=0, fade_rank_from=0, fade_rank_to=200, fade_min_age_days=30,
                      fade_max_open=4, fade_fresh_minutes=30, fade_bull_pause=True, fade_max_spread=0.02,
+                     fade_fast_rise=0.10, fade_position_fast=0.04, fade_position_slow=0.02,
                      fade_weak_drop=0.03, fade_weak_minutes=60, fade_stop_above_high=0.10)
 _REGIME = {}
 _INFO = {}                                          # per symbol: pump speed from the last fresh_cross
@@ -176,6 +182,22 @@ def weakness(sym, first_ms, drop, minutes):
     high = max([hi for _, hi, _ in after] or [0.0]) or None
     return dict(signal=False, expired=len(closed) >= n or now - first_ms > (minutes + 15) * 60e3, high=high, drop=None,
                 waited=round((now - first_ms) / 60e3))
+
+
+def rise_1h(sym):
+    """The coin's rise over the last hour, from the last CLOSED 5-minute candle to the one 12 candles earlier, as
+    tested. None when it cannot be read (then the smaller position is used)."""
+    now = time.time() * 1000
+    try:
+        rows = bingx.public("/openApi/swap/v3/quote/klines", symbol=sym, interval="5m", startTime=int(now - 100 * 60e3),
+                            limit=30) or []
+        cl = {int(r["time"]): float(r["close"]) for r in rows if int(r["time"]) + 300e3 <= now}
+        last = max(cl)
+        if now - last > 20 * 60e3:
+            return None
+        return cl[last] / cl[last - 3600000] - 1
+    except Exception:
+        return None
 
 
 def _watch(data=None):
@@ -414,7 +436,10 @@ def run(snap=None):
             high = max(wk["high"] or price, price)
             stop_pct = min(c["fade_stop"], high * (1 + c["fade_stop_above_high"]) / price - 1)
             used = sum(p["notional"] for p in sb.open_positions(c["mode"]))
-            notional = min(eq * c["fade_position_pct"], eq * c["fade_max_risk"] / stop_pct, eq * c["max_leverage"] - used)
+            r1 = rise_1h(sym)
+            fast = r1 is not None and r1 >= c["fade_fast_rise"]
+            size = c["fade_position_fast"] if fast else c["fade_position_slow"]
+            notional = min(eq * size, eq * c["fade_max_risk"] / stop_pct, eq * c["max_leverage"] - used)
             qty = sb._round_down(notional / price, m["qp"])
             if qty < m["min_qty"] or qty * price < m["min_usdt"]:
                 notes.append(f"{sym}: below BingX's minimum order size")
@@ -427,7 +452,9 @@ def run(snap=None):
                      hold=float(c["fade_hold_hours"]), waited=wk["waited"], drop=100 * wk["drop"], high=high,
                      stop=price * (1 + stop_pct), stop_pct=100 * stop_pct)
             sig = dict(side="SHORT", kind="fade", setup="fade", stop_pct=stop_pct,
-                       why=f"up {100 * x['rise']:.0f}% in 24h (volume rank {x['rank']}): fade the pump",
+                       why=f"up {100 * x['rise']:.0f}% in 24h (volume rank {x['rank']}): fade the pump. "
+                           + (f"{'FAST' if fast else 'Slow'} pump ({100 * r1:+.0f}% in the last hour)" if r1 is not None else
+                              "Pump speed unknown") + f": {100 * size:g}% position",
                        expected=sb._expected("fade"), time_limit_h=c["fade_hold_hours"],
                        exits=[f"STOP at {price * (1 + stop_pct):.6g} ({stop_pct:.1%} above entry, 10% above the pump's high): "
                               f"a full planned loss of ${risk_usd:,.0f} (1R).",
@@ -443,7 +470,8 @@ def run(snap=None):
                                    btc_90d=reg.get("r90"), up_last_4h=(_INFO.get(sym) or {}).get("up4h"),
                                    spread=bk.get("spread"), funding=bk.get("funding"), funding_hours=bk.get("funding_hours"),
                                    entry="weakness", minutes_waited=wk["waited"], pump_high=high, drop_from_high=round(wk["drop"], 4),
-                                   stop_pct=round(stop_pct, 4))
+                                   stop_pct=round(stop_pct, 4), rise_1h=None if r1 is None else round(r1, 4), fast=fast,
+                                   position_pct=size)
             if c["mode"] == "live":                                  # real money waits for the user's APPROVE
                 sb._exec("INSERT INTO swing_pending(ts,symbol,cls,kind,side,qty,ref_price,stop_pct,atr_pct,risk_usd,"
                          "notional,status,note,plan) VALUES (?,?,?,?,?,?,?,?,?,?,?,'waiting',?,?)",
