@@ -99,15 +99,16 @@ def record_open(pos_id, mode, plan, entry_price=None, stop_price=None):
 
 
 # ================================================================ after the close
-def review(p, exit_price, reason, pnl, plan=None):
+def review(p, exit_price, reason, pnl, plan=None, now=None):
     """p: the position row (entry, side, init_stop_pct, best_gain, mfe, mae, stop_gain, entry_ts)."""
+    now = now or time.time()
     sign = 1 if p["side"] == "LONG" else -1
     sd = p.get("init_stop_pct") or 0.03
     move = sign * (exit_price / p["entry"] - 1)
     r = (pnl / p["risk_usd"]) if p.get("risk_usd") else move / sd
     mfe = max(p.get("mfe") or 0, p.get("best_gain") or 0) / sd
     mae = (p.get("mae") or 0) / sd
-    hours = (time.time() - (p.get("entry_ts") or time.time())) / 3600
+    hours = (now - (p.get("entry_ts") or now)) / 3600
     planned = reason in ("stop", "gap", "exchange", "time", "trail", "target")
     exp = (plan or {}).get("expected") or {}
     avg_win_r = exp.get("avg_win_r") or 2.5
@@ -138,22 +139,23 @@ def review(p, exit_price, reason, pnl, plan=None):
         why += f" It went {mfe:.1f}R our way at best before turning."
     if tag in ("gave_back", "small_win", "big_win"):
         why += f" Best point +{mfe:.1f}R, kept {r:+.1f}R ({(r / mfe if mfe > 0 else 0):.0%} of it)."
-    return dict(exit=dict(price=exit_price, reason=reason, at=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())),
+    return dict(exit=dict(price=exit_price, reason=reason, at=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now))),
                 result=dict(pct=round(100 * move, 2), usd=round(pnl, 2), r=round(r, 2)),
                 hours=round(hours, 1), mfe_r=round(mfe, 2), mae_r=round(mae, 2), slippage_r=slip_r,
                 followed_plan=planned, verdict=verdict, tag=tag, why=why)
 
 
-def record_close(p, exit_price, reason, pnl):
+def record_close(p, exit_price, reason, pnl, now=None):
+    now = now or time.time()
     j = (_rows("SELECT * FROM swing_journal WHERE pos_id=? ORDER BY id DESC LIMIT 1", (p["id"],)) or [None])[0]
     plan = json.loads(j["plan"]) if j and j.get("plan") else None
-    rv = review(p, exit_price, reason, pnl, plan)
+    rv = review(p, exit_price, reason, pnl, plan, now)
     if j:
-        _exec("UPDATE swing_journal SET closed_ts=?, review=? WHERE id=?", (time.time(), json.dumps(rv), j["id"]))
+        _exec("UPDATE swing_journal SET closed_ts=?, review=? WHERE id=?", (now, json.dumps(rv), j["id"]))
     else:                                             # a position from before the journal existed
         _exec("INSERT INTO swing_journal(pos_id,mode,symbol,side,setup,opened_ts,plan,closed_ts,review) VALUES (?,?,?,?,?,?,?,?,?)",
               (p["id"], p["mode"], p["symbol"], p["side"], p.get("kind") or "trend", p.get("entry_ts"), None,
-               time.time(), json.dumps(rv)))
+               now, json.dumps(rv)))
     return rv
 
 

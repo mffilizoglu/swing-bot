@@ -83,6 +83,7 @@ def _ensure():
         c.execute("CREATE TABLE IF NOT EXISTS swing_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, mode TEXT, "
                   "kind TEXT, symbol TEXT, text TEXT)")
         for table, col in (("swing_positions", "mfe REAL DEFAULT 0"), ("swing_positions", "mae REAL DEFAULT 0"),
+                           ("swing_positions", "real_fill INTEGER"),          # 1 = exit and P/L read from BingX
                            ("swing_pending", "plan TEXT")):
             try:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {col}")      # older databases
@@ -305,16 +306,59 @@ def _close(p, price, reason, c, client=None):
     pnl = sign * (price / p["entry"] - 1) * p["notional"] - 2 * 0.0005 * p["notional"]
     if client is not None and reason not in ("stop", "gap", "exchange"):
         client.market(p["symbol"], p["side"], p["qty"], opening=False)
-    _exec("UPDATE swing_positions SET status='closed', exit=?, exit_ts=?, reason=?, pnl=? WHERE id=?",
-          (price, time.time(), reason, pnl, p["id"]))
+    ts, real, note = time.time(), None, ""
+    if p.get("mode") in ("demo", "live"):                    # never assume the price: ask BingX what it filled
+        for _ in range(5):
+            time.sleep(1)
+            try:
+                real = (client or bingx.Client(p["mode"])).closed_trade(p["symbol"], p["side"], p["entry_ts"], ts)
+            except Exception:
+                real = None
+            if real:
+                break
+        if real:
+            price, pnl, ts = real["price"], real["pnl"], real["ts"]
+            if reason == "exchange" and abs(price / p["stop"] - 1) > 0.03:
+                note = (f" BingX's mark price reached the stop ({p['stop']:.6g}), but the order filled at the traded "
+                        f"price, {price:.6g}.")
+        else:
+            note = " Estimated: BingX's fill was not readable yet, it is corrected automatically."
+    _exec("UPDATE swing_positions SET status='closed', exit=?, exit_ts=?, reason=?, pnl=?, real_fill=? WHERE id=?",
+          (price, ts, reason, pnl, 1 if real else None, p["id"]))
     try:
         row = _rows("SELECT * FROM swing_positions WHERE id=?", (p["id"],))[0]
-        rv = journal.record_close(row, price, reason, pnl)
+        rv = journal.record_close(row, price, reason, pnl, ts)
         verdict = f" {rv['verdict']}, {rv['result']['r']:+.1f}R."
     except Exception as e:
         verdict = f" (journal: {e})"
     event("close", p["symbol"], f"Closed {p['side']} {p['symbol']} at {price:.6g} ({reason}): "
-                                f"{sign * (price / p['entry'] - 1):+.1%}, ${pnl:+,.0f}.{verdict}", c["mode"], push=True)
+                                f"{sign * (price / p['entry'] - 1):+.1%}, ${pnl:+,.0f}.{verdict}{note}", c["mode"], push=True)
+
+
+def reconcile(c, client):
+    """Closed trades whose result was only estimated (stop price, last price): replace it with BingX's own fills,
+    fees and funding. 15 Dec 2026: ARK was booked at its stop (-$815) while BingX filled it at 0.139 (-$49)."""
+    if client is None:
+        return 0
+    rows = _rows("SELECT * FROM swing_positions WHERE mode=? AND status='closed' AND real_fill IS NULL AND entry_ts>? "
+                 "AND exit_ts<?", (c["mode"], time.time() - 6.5 * 86400, time.time() - 20))
+    fixed, before, after = 0, 0.0, 0.0
+    for p in rows:
+        try:
+            real = client.closed_trade(p["symbol"], p["side"], p["entry_ts"], p["exit_ts"])
+            if not real:
+                continue
+            _exec("UPDATE swing_positions SET exit=?, exit_ts=?, pnl=?, real_fill=1 WHERE id=?",
+                  (real["price"], real["ts"], real["pnl"], p["id"]))
+            row = _rows("SELECT * FROM swing_positions WHERE id=?", (p["id"],))[0]
+            journal.record_close(row, real["price"], p["reason"], real["pnl"], real["ts"])
+            fixed, before, after = fixed + 1, before + (p["pnl"] or 0), after + real["pnl"]
+        except Exception:
+            continue                                         # still marked as estimated: tried again next scan
+    if fixed:
+        event("fix", "", f"Corrected {fixed} closed trade(s) to BingX's actual fills, fees and funding: together "
+                         f"${after:+,.0f} (was estimated at ${before:+,.0f}).", c["mode"])
+    return fixed
 
 
 def _pmeta(sym, c):

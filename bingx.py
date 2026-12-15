@@ -188,6 +188,29 @@ class Client:
         d = self._signed("GET", "/openApi/swap/v2/trade/openOrders", dict(symbol=symbol))
         return (d or {}).get("orders") or []
 
+    def closed_trade(self, symbol, position_side, t_open, t_close):
+        """What BingX ACTUALLY did with a finished position (times in seconds): dict(price, ts, pnl, fees, funding), pnl
+        after fees and funding. None if its closing orders are not (yet) in the order history, which covers 7 days."""
+        lo, hi = int((t_open - 90) * 1000), int((t_close + 300) * 1000)
+        d = self._signed("GET", "/openApi/swap/v2/trade/allOrders", dict(symbol=symbol, startTime=lo, endTime=hi, limit=100))
+        done = [o for o in (d or {}).get("orders") or [] if o.get("status") == "FILLED" and o.get("positionSide") == position_side]
+        out_side = "SELL" if position_side == "LONG" else "BUY"
+        at = lambda o: int(o.get("updateTime") or o["time"]) / 1000
+        key = lambda o: (at(o), int(o.get("orderId") or 0))                  # order ids rise with time
+        ins = sorted((o for o in done if o.get("side") != out_side and at(o) <= t_open + 5), key=key)[-1:]
+        # only what closed AFTER this opening: the same coin's previous trade may have ended seconds before it
+        outs = [o for o in done if ins and o.get("side") == out_side and key(o) > key(ins[0])]
+        q_in, q_out = sum(float(o["executedQty"]) for o in ins), sum(float(o["executedQty"]) for o in outs)
+        if not outs or not ins or abs(q_out / q_in - 1) > 0.02:            # not the whole position: do not guess
+            return None
+        fees = sum(float(o.get("commission") or 0) for o in ins + outs)
+        end = max(at(o) for o in outs)
+        inc = self._signed("GET", "/openApi/swap/v2/user/income", dict(symbol=symbol, incomeType="FUNDING_FEE", startTime=lo,
+                                                                       endTime=hi, limit=100)) or []
+        funding = sum(float(x["income"]) for x in inc if t_open <= int(x["time"]) / 1000 <= end + 60)
+        return dict(price=sum(float(o["avgPrice"]) * float(o["executedQty"]) for o in outs) / q_out, ts=end, fees=fees,
+                    funding=funding, pnl=sum(float(o.get("profit") or 0) for o in outs) + fees + funding)
+
     # set-up
     def set_leverage(self, symbol, side, leverage):
         return self._signed("POST", "/openApi/swap/v2/trade/leverage",
