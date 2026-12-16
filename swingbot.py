@@ -43,6 +43,9 @@ import db
 import swing_journal as journal
 
 DEFAULTS = dict(
+    # 16 Dec 2026, the user's decision: no NEW trades by either rule. Full retest on futures prices, all coins by volume at
+    # the time: fade -0.01%/trade (2,874 trades), crypto trend +0.01R (230). Open trades keep their stops and exits.
+    new_trades_paused=True,
     mode="paper", paper_capital=10000.0, risk_per_trade=0.015, blowoff_risk=0.0075, stop_pct=0.03,
     stop_atr_mult=2.0, stop_min=0.015, stop_max=0.15,
     max_leverage=2.0, max_positions=4, ladder=[[0.10, 0.0], [0.15, 0.05], [0.20, 0.10]], ladder_step=0.05,
@@ -275,6 +278,8 @@ def equity(c, client=None):
 
 def halts(c, eq, snap):
     out = []
+    if c.get("new_trades_paused"):
+        out.append("new trades are PAUSED since 16 Dec 2026, open trades are still managed")
     if db.get_setting("swing_kill") == "1":
         out.append("the kill switch is on")
     V = (snap or {}).get("verification") or {}
@@ -618,7 +623,8 @@ def run_daily(snap, force=False):
                     except Exception as e:
                         event("error", sym, f"{sym}: {type(e).__name__}: {e}", c["mode"])
         else:
-            event("halt", "", "No new trades today: " + "; ".join(stop_reasons), c["mode"], push=True)
+            event("halt", "", "No new trades today: " + "; ".join(stop_reasons), c["mode"],
+                  push=not c.get("new_trades_paused"))               # a planned pause is no daily alarm
         db.set_setting(f"swing_lastrun_{c['mode']}", today)
         db.set_setting(f"swing_lastsignals_{c['mode']}", json.dumps(dict(day=today, signals=signals_seen, regime=reg, winds=winds)))
         return dict(opened=opened, proposals=proposals, halts=stop_reasons, signals=signals_seen)

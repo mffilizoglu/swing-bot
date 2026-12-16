@@ -90,7 +90,7 @@
     var rg = F.regime || {};
     h += '<div class="sect">FADE THE PUMP</div><div class="card small">' +
       'Market: ' + (rg.error ? '<span class="dim">unknown</span>' : rg.steady_bull ? '<b class="r">STEADY BULL, fade paused</b>' :
-        '<b>BTC ' + (rg.above200 ? 'above' : 'below') + ' its 200-day, ' + pct(rg.r90, 0) + ' in 90 days</b>, fade on') +
+        '<b>BTC ' + (rg.above200 ? 'above' : 'below') + ' its 200-day, ' + pct(rg.r90, 0) + ' in 90 days</b>' + ((F.halts || []).length ? '' : ', fade on')) +
       ' &middot; open <b>' + (F.open_now || 0) + ' / ' + (F.max_open || 4) + '</b> &middot; last scan ' + (F.last_scan ? dur(now - F.last_scan) + ' ago' : '--') +
       (F.score ? '<br>Scorecard: <b class="' + (F.score.state === 'warning' ? 'r' : F.score.state === 'ok' ? 'g' : '') + '">' + esc(F.score.text) + '</b>' : '') +
       ((F.halts || []).length ? '<br><b class="r">Halted: ' + esc(F.halts.join('; ')) + '</b>' : '') +
